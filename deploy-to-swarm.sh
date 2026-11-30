@@ -4,14 +4,14 @@
 #
 # Architecture:
 # - Collector is deployed as a Docker Swarm global service (one instance per node)
-# - eBPF agent is deployed separately on each node via docker-compose (requires network_mode: host)
-# - Communication between collector and eBPF agent happens via Unix sockets on shared /var/lib/better-stack volume
+# - The better-stack-collector-host container is deployed separately on each node via docker-compose (requires network_mode: host)
+# - Communication between collector and host container happens via Unix sockets on shared /var/lib/better-stack volume
 #
 # What it does:
 # 1. Connects to swarm manager node via SSH
 # 2. Creates /var/lib/better-stack directory on all nodes
 # 3. Deploys collector as a global swarm service
-# 4. Installs eBPF agent on each node via docker-compose
+# 4. Installs the better-stack-collector-host container on each node via docker-compose
 # 5. Optionally attaches collector to overlay networks for service discovery
 #
 # Required environment variables:
@@ -130,7 +130,7 @@ COLLECT_OTEL_GRPC_PORT="${COLLECT_OTEL_GRPC_PORT:-}"
 COLLECT_OTEL_BIND_ADDRESS="${COLLECT_OTEL_BIND_ADDRESS:-}"
 SWARM_SIZING_FILE="${SWARM_SIZING_FILE:-}"
 
-# Shell code that runs on each node before the eBPF agent starts there
+# Shell code that runs on each node before the host container starts there
 IFS= read -r -d '' SIZING_FUNCTIONS <<'SIZING_FUNCTIONS_EOF' || true
 # >>> sizing functions (the same text is in install.sh and deploy-to-swarm.sh; keep both copies identical)
 # Container sizes. A size comes from the environment, then from the sizing file, then from the default.
@@ -659,8 +659,8 @@ EOF
     echo
 }
 
-# Function to deploy eBPF agent to a single node
-deploy_ebpf_to_node() {
+# Function to deploy the host container to a single node
+deploy_collector_host_to_node() {
     local node="$1"
     local node_target
     node_target=$(get_node_target "$node")
@@ -686,7 +686,7 @@ echo \"Wrote this node's sizes to \$SIZING_FILE\""
     if $SSH_CMD "$node_target" /bin/bash <<EOF
         set -e
 
-        # Create shared directory for collector/eBPF agent communication (must exist before swarm service starts)
+        # Create shared directory for collector/host container communication (must exist before swarm service starts)
         mkdir -p /var/lib/better-stack
         chmod 755 /var/lib/better-stack
 
@@ -695,9 +695,9 @@ echo \"Wrote this node's sizes to \$SIZING_FILE\""
         cd "\$TEMP_DIR"
         trap "rm -rf \$TEMP_DIR" EXIT
 
-        # Download eBPF compose file
-        echo "Downloading eBPF compose file..."
-        curl -sSL "${GITHUB_RAW_BASE}/swarm/docker-compose.swarm-ebpf.yml" -o docker-compose.yml
+        # Download host container compose file
+        echo "Downloading host container compose file..."
+        curl -sSL "${GITHUB_RAW_BASE}/swarm/docker-compose.swarm-collector-host.yml" -o docker-compose.yml
 
         # Replace image tag if not latest
         if [ "$image_tag" != "latest" ]; then
@@ -747,31 +747,31 @@ $write_node_sizing
         echo "  CPU limit \$COLLECTOR_HOST_CPUS, memory limit \$COLLECTOR_HOST_MEM_LIMIT, GOMEMLIMIT \$COLLECTOR_HOST_GOMEMLIMIT, OBI restarts above \$COLLECTOR_HOST_OBI_RESTART_MIB MiB"
 
         # Stop old project names if present (for upgrades from older versions:
-        # the agent was previously deployed as better-stack-ebpf, and before that better-stack-beyla)
+        # the host container was previously deployed as better-stack-ebpf, and before that better-stack-beyla)
         echo "Stopping old better-stack-ebpf/better-stack-beyla services if present..."
         \$COMPOSE_CMD -p better-stack-ebpf down 2>/dev/null || true
         \$COMPOSE_CMD -p better-stack-beyla down 2>/dev/null || true
 
-        # Pull and start eBPF agent
-        echo "Pulling eBPF image..."
+        # Pull and start the host container
+        echo "Pulling host container image..."
         \$COMPOSE_CMD -f docker-compose.yml -p better-stack-collector-host pull
 
-        echo "Starting eBPF agent..."
+        echo "Starting host container..."
         \$COMPOSE_CMD -f docker-compose.yml -p better-stack-collector-host up -d
 
-        echo "Checking eBPF agent status..."
+        echo "Checking host container status..."
         docker ps --filter "name=better-stack-collector-host" --format "table {{.Names}}\t{{.Status}}"
 EOF
     then
-        print_green "✓ eBPF agent installed on $node"
+        print_green "✓ Host container installed on $node"
     else
-        print_red "✗ Failed to install eBPF agent on $node"
+        print_red "✗ Failed to install host container on $node"
         return 1
     fi
 }
 
 # Function to uninstall from a single node
-uninstall_ebpf_from_node() {
+uninstall_collector_host_from_node() {
     local node="$1"
     local node_target
     node_target=$(get_node_target "$node")
@@ -779,7 +779,7 @@ uninstall_ebpf_from_node() {
     if $SSH_CMD "$node_target" /bin/bash <<'EOF'
         set -e
 
-        echo "Stopping and removing eBPF agent container..."
+        echo "Stopping and removing host container..."
 
         # Try docker-compose first (handle current and old project names)
         if docker compose version &> /dev/null; then
@@ -800,12 +800,12 @@ uninstall_ebpf_from_node() {
         docker stop better-stack-beyla 2>/dev/null || true
         docker rm better-stack-beyla 2>/dev/null || true
 
-        echo "eBPF agent removed."
+        echo "Host container removed."
 EOF
     then
-        print_green "✓ eBPF agent uninstalled from $node"
+        print_green "✓ Host container uninstalled from $node"
     else
-        print_red "✗ Failed to uninstall eBPF agent from $node"
+        print_red "✗ Failed to uninstall host container from $node"
         return 1
     fi
 }
@@ -854,13 +854,13 @@ fi
 # Main execution
 case "$ACTION" in
     "install")
-        # Deploy eBPF agent to each node first (this also creates /var/lib/better-stack directory)
+        # Deploy the host container to each node first (this also creates /var/lib/better-stack directory)
         CURRENT=0
         for NODE in $NODES; do
             ((CURRENT++))
-            print_blue "Installing eBPF agent on node: $NODE ($CURRENT/$NODE_COUNT)"
-            if ! deploy_ebpf_to_node "$NODE"; then
-                print_red "Aborting deployment due to eBPF agent installation failure on $NODE"
+            print_blue "Installing host container on node: $NODE ($CURRENT/$NODE_COUNT)"
+            if ! deploy_collector_host_to_node "$NODE"; then
+                print_red "Aborting deployment due to host container installation failure on $NODE"
                 exit 1
             fi
             echo
@@ -872,16 +872,16 @@ case "$ACTION" in
         print_green "✓ Better Stack collector successfully installed on all swarm nodes!"
         echo
         print_blue "Collector is running as a Docker Swarm global service."
-        print_blue "eBPF agent is running as docker-compose on each node."
+        print_blue "The better-stack-collector-host container is running as docker-compose on each node."
         ;;
 
     "uninstall")
-        # Uninstall eBPF agent from each node first
+        # Uninstall the host container from each node first
         CURRENT=0
         for NODE in $NODES; do
             ((CURRENT++))
-            print_blue "Uninstalling eBPF agent from node: $NODE ($CURRENT/$NODE_COUNT)"
-            uninstall_ebpf_from_node "$NODE"
+            print_blue "Uninstalling host container from node: $NODE ($CURRENT/$NODE_COUNT)"
+            uninstall_collector_host_from_node "$NODE"
             echo
         done
 
@@ -898,25 +898,25 @@ case "$ACTION" in
         # Remove collector stack first
         uninstall_collector_stack
 
-        # Uninstall eBPF agent from each node
+        # Uninstall the host container from each node
         CURRENT=0
         for NODE in $NODES; do
             ((CURRENT++))
-            print_blue "Removing eBPF agent from node: $NODE ($CURRENT/$NODE_COUNT)"
-            uninstall_ebpf_from_node "$NODE"
+            print_blue "Removing host container from node: $NODE ($CURRENT/$NODE_COUNT)"
+            uninstall_collector_host_from_node "$NODE"
             echo
         done
 
         print_blue "Waiting for cleanup..."
         sleep 5
 
-        # Deploy eBPF agent to each node first (this also creates /var/lib/better-stack directory)
+        # Deploy the host container to each node first (this also creates /var/lib/better-stack directory)
         CURRENT=0
         for NODE in $NODES; do
             ((CURRENT++))
-            print_blue "Installing eBPF agent on node: $NODE ($CURRENT/$NODE_COUNT)"
-            if ! deploy_ebpf_to_node "$NODE"; then
-                print_red "Aborting force upgrade due to eBPF agent installation failure on $NODE"
+            print_blue "Installing host container on node: $NODE ($CURRENT/$NODE_COUNT)"
+            if ! deploy_collector_host_to_node "$NODE"; then
+                print_red "Aborting force upgrade due to host container installation failure on $NODE"
                 exit 1
             fi
             echo
@@ -932,15 +932,15 @@ case "$ACTION" in
         CURRENT=0
         for NODE in $NODES; do
             ((CURRENT++))
-            print_blue "Deploying eBPF agent on node: $NODE ($CURRENT/$NODE_COUNT)"
-            if ! deploy_ebpf_to_node "$NODE"; then
-                print_red "Aborting due to eBPF agent deployment failure on $NODE"
+            print_blue "Deploying host container on node: $NODE ($CURRENT/$NODE_COUNT)"
+            if ! deploy_collector_host_to_node "$NODE"; then
+                print_red "Aborting due to host container deployment failure on $NODE"
                 exit 1
             fi
             echo
         done
 
-        print_green "✓ eBPF agent deployed on all swarm nodes. The collector service was not changed."
+        print_green "✓ Host container deployed on all swarm nodes. The collector service was not changed."
         ;;
 esac
 
