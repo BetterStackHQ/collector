@@ -60,7 +60,7 @@ services:
       # Go starts to collect garbage harder at this size. Well below the memory limit, as in the Helm chart:
       # OBI works a little more and stays smaller.
       - GOMEMLIMIT=${COLLECTOR_HOST_GOMEMLIMIT:-900MiB}
-      # Pass hostname of host machine to eBPF agent; needs `export HOSTNAME` before running `docker compose up`
+      # Pass hostname of host machine to the host container; needs `export HOSTNAME` before running `docker compose up`
       - HOSTNAME
       # Enable dockerprobe
       - ENABLE_DOCKERPROBE
