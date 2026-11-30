@@ -110,7 +110,8 @@ Both install.sh and deploy-to-swarm.sh check for the other's naming convention t
 - eBPF deployed per-node via docker-compose (swarm doesn't support privileged/host network)
 - Supports install/uninstall/force_upgrade/collector_host_only actions; `collector_host_only` deploys the `better-stack-collector-host` container on each node again without `COLLECTOR_SECRET`
 - Each node sizes its `better-stack-collector-host` container from its own `/var/lib/better-stack/sizing.env`; the collector service has one size for all nodes
-- `SWARM_SIZING_FILE` points to a file on the operator's machine with `[node names]` sections of `COLLECTOR_HOST_*` keys. The script checks the whole file before it deploys anything, then replaces the sizing file of every node: a node the file names gets its section, any other node gets the defaults
+- The collector service gets its size from `COLLECTOR_CPUS`, `COLLECTOR_MEM_LIMIT` and `COLLECTOR_MEM_RESERVATION` in the environment, then from `SWARM_SIZING_FILE`, then from the `better-stack.sizing` label of the running service, then from the defaults (1.2 CPUs, 1024m, no reservation: on Swarm a reservation can keep the task pending). The label holds only the sizes set by hand, so a later change of a default reaches every swarm. The CPU limit is lowered to the smallest node's CPU count, because Swarm rejects the task on a node with fewer CPUs
+- `SWARM_SIZING_FILE` points to a file on the operator's machine with `[node names]` sections of `COLLECTOR_HOST_*` keys, and the collector service's `COLLECTOR_*` keys above the first section. The script checks the whole file before it deploys anything, then replaces the sizing file of every node and the collector's size: a node the file names gets its section, any other node and any collector key the file does not set gets the default
 - The sizing functions are the same text in `install.sh` and `deploy-to-swarm.sh` (between the `sizing functions` markers), and CI checks that
 
 ### Script layout
@@ -125,7 +126,7 @@ Both install.sh and deploy-to-swarm.sh check for the other's naming convention t
 - `CLUSTER_COLLECTOR` — Force cluster collector mode (default: false)
 - `MOUNT_HOST_PATHS` (optional) — Comma-separated host paths instead of default `/:/host:ro`
 - `COLLECT_OTEL_HTTP_PORT` / `COLLECT_OTEL_GRPC_PORT` (optional) — OTel ingestion ports
-- `COLLECTOR_CPUS`, `COLLECTOR_MEM_LIMIT`, `COLLECTOR_MEM_RESERVATION`, `COLLECTOR_HOST_CPUS`, `COLLECTOR_HOST_MEM_LIMIT`, `COLLECTOR_HOST_MEM_RESERVATION`, `COLLECTOR_HOST_GOMEMLIMIT`, `COLLECTOR_HOST_OBI_RESTART_MIB` (optional) — container sizes; `deploy-to-swarm.sh` reads the `COLLECTOR_HOST_*` ones from each node's sizing file only
+- `COLLECTOR_CPUS`, `COLLECTOR_MEM_LIMIT`, `COLLECTOR_MEM_RESERVATION`, `COLLECTOR_HOST_CPUS`, `COLLECTOR_HOST_MEM_LIMIT`, `COLLECTOR_HOST_MEM_RESERVATION`, `COLLECTOR_HOST_GOMEMLIMIT`, `COLLECTOR_HOST_OBI_RESTART_MIB` (optional) — container sizes; `deploy-to-swarm.sh` reads the `COLLECTOR_HOST_*` ones from each node's sizing file only, and the other three for the collector service
 - `COLLECT_OTEL_BIND_ADDRESS` (optional) — Listen address of the OTel receiver, e.g. `[::]`; unset lets the collector pick it
 
 ### Swarm-specific (deploy-to-swarm.sh)
@@ -133,7 +134,7 @@ Both install.sh and deploy-to-swarm.sh check for the other's naming convention t
 - `ACTION` — install (default), uninstall, force_upgrade, or collector_host_only
 - `SSH_CMD` — Custom SSH command (default: ssh), e.g., `tsh ssh` for Teleport
 - `ATTACH_NETWORKS` — Comma-separated overlay networks (auto-detected if not set)
-- `SWARM_SIZING_FILE` — Local file with `better-stack-collector-host` container sizes per node, pushed to the nodes on install, force_upgrade and collector_host_only
+- `SWARM_SIZING_FILE` — Local file with `better-stack-collector-host` container sizes per node, pushed to the nodes on install, force_upgrade and collector_host_only, and the collector service's size, used on install and force_upgrade
 
 ## CI/CD
 
