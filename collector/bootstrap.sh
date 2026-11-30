@@ -262,14 +262,14 @@ log_info "Manifest version: $MANIFEST_VERSION"
 log_info "Files downloaded: $FILES_COUNT"
 log_info "Location: $MANIFEST_DIR"
 
-# Wait for eBPF supervisor socket (up to 30 seconds)
+# Wait for the host container's supervisor socket (up to 30 seconds)
 WAIT_SECONDS=30
 EBPF_SOCKET_EXISTS=false
 
-log_info "Waiting up to ${WAIT_SECONDS}s for eBPF supervisor socket..."
+log_info "Waiting up to ${WAIT_SECONDS}s for the host container's supervisor socket..."
 for i in $(seq 1 $WAIT_SECONDS); do
     if [ -S "$EBPF_SOCKET" ]; then
-        log_info "eBPF supervisor socket found after ${i}s"
+        log_info "Host container's supervisor socket found after ${i}s"
         EBPF_SOCKET_EXISTS=true
         break
     fi
@@ -277,16 +277,16 @@ for i in $(seq 1 $WAIT_SECONDS); do
 done
 
 if [ "$EBPF_SOCKET_EXISTS" = true ]; then
-    # Socket exists - reload eBPF supervisor
-    log_info "Reloading eBPF supervisor configuration..."
+    # Socket exists - reload the host container's supervisor
+    log_info "Reloading the host container's supervisor configuration..."
     supervisorctl -c "$EBPF_SUPERVISOR_CONF" reread
     supervisorctl -c "$EBPF_SUPERVISOR_CONF" update
 else
     # Socket not found - mark as unprovisioned
-    log_warn "eBPF supervisor socket not found after ${WAIT_SECONDS}s"
-    log_warn "Marking eBPF agent as unprovisioned"
+    log_warn "Host container's supervisor socket not found after ${WAIT_SECONDS}s"
+    log_warn "Marking the host container as unprovisioned"
     date > "$EBPF_UNPROVISIONED_FILE"
-    log_info "eBPF unprovisioned marker written to: $EBPF_UNPROVISIONED_FILE"
+    log_info "Host container unprovisioned marker written to: $EBPF_UNPROVISIONED_FILE"
 fi
 
 # Mark bootstrap as completed

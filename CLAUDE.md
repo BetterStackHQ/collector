@@ -8,7 +8,7 @@ Better Stack Collector is a Docker-based monitoring solution that collects metri
 
 Two containers are built here:
 - **Collector** (`collector/Dockerfile`) — Vector + Cluster Agent + Ruby on Debian, bootstrapped via manifest API
-- **eBPF** (`ebpf/Dockerfile`) — OBI + Better Stack eBPF Agent + Cluster Agent + Node Exporter + Postgres Exporter + Ruby on Debian, provisioned by the collector's bootstrap
+- **Host container** (`ebpf/Dockerfile`, image `collector-ebpf`, container `better-stack-collector-host`) — OBI + Better Stack eBPF Agent + Cluster Agent + Node Exporter + Postgres Exporter + Ruby on Debian, provisioned by the collector's bootstrap
 
 ## Repository Structure
 
@@ -16,7 +16,7 @@ Two containers are built here:
 install.sh                  # Docker Compose installation (downloads compose file from GitHub, deploys)
 uninstall.sh                # Docker Compose uninstall
 deploy-to-swarm.sh          # Docker Swarm deployment (SSH to manager + nodes)
-docker-compose.yml          # Standard compose: collector + ebpf services
+docker-compose.yml          # Standard compose: collector + collector-host services
 docker-compose.seccomp.yml  # Same with seccomp for Docker < 20.10.10
 collector-seccomp.json      # Seccomp profile allowing clone3 for Tokio/Vector
 collector/
@@ -32,7 +32,7 @@ ebpf/
   run_supervisord.sh
 swarm/
   docker-compose.swarm-collector.yml  # Swarm global service for collector
-  docker-compose.swarm-ebpf.yml      # Regular docker-compose for eBPF (needs host network)
+  docker-compose.swarm-collector-host.yml  # Regular docker-compose for the host container (needs host network)
 ```
 
 > **These version numbers are duplicated in several places — keep them in sync.** The source of truth is the `FROM`/`ARG` pins in `collector/Dockerfile` and `ebpf/Dockerfile`. When you bump one, also update its `ENV *_VERSION` line in `collector/Dockerfile` (if it has one) and the summary above.
@@ -43,8 +43,8 @@ swarm/
 # Build collector image
 docker build -t better-stack-collector -f collector/Dockerfile .
 
-# Build eBPF image
-docker build -t better-stack-ebpf -f ebpf/Dockerfile .
+# Build the host container's image
+docker build -t better-stack-collector-host -f ebpf/Dockerfile .
 
 # Run locally with Docker Compose
 export HOSTNAME
@@ -71,11 +71,11 @@ On container start:
 2. Bootstrap config only runs `bootstrap.sh`
 3. `bootstrap.sh` calls the Better Stack manifest API to download all application files (Ruby scripts, real supervisor configs, healthchecks, etc.) into `/var/lib/better-stack/`
 4. Reloads supervisor with the real config, which starts Vector, updater, proxy, etc.
-5. Also provisions the eBPF container via shared Unix socket on `/var/lib/better-stack/`
+5. Also provisions the host container via shared Unix socket on `/var/lib/better-stack/`
 
 ### Container Communication
 
-- **eBPF → Collector**: Via host network mode
+- **Host container → Collector**: Via host network mode
   - Cluster Agent polls `http://localhost:33000/v1/cluster-agent-enabled`
   - Cluster Agent fetches database config from `http://localhost:33000/v1/config`
   - Better Stack eBPF Agent pushes metrics to the collector proxy at `http://localhost:33000` and serves Prometheus metrics at `http://localhost:39100/metrics`
@@ -107,7 +107,7 @@ Both install.sh and deploy-to-swarm.sh check for the other's naming convention t
 - SSHes into manager node, discovers swarm nodes
 - Optional node filtering via `better-stack.collector=true` label
 - Collector deployed as global swarm service via `docker stack deploy`
-- eBPF deployed per-node via docker-compose (swarm doesn't support privileged/host network)
+- The host container is deployed per-node via docker-compose (swarm doesn't support privileged/host network)
 - Supports install/uninstall/force_upgrade/collector_host_only actions; `collector_host_only` deploys the `better-stack-collector-host` container on each node again without `COLLECTOR_SECRET`
 - Each node sizes its `better-stack-collector-host` container from its own `/var/lib/better-stack/sizing.env`; the collector service has one size for all nodes
 - The collector service gets its size from `COLLECTOR_CPUS`, `COLLECTOR_MEM_LIMIT` and `COLLECTOR_MEM_RESERVATION` in the environment, then from `SWARM_SIZING_FILE`, then from the `better-stack.sizing` label of the running service, then from the defaults (1.2 CPUs, 1024m, no reservation: on Swarm a reservation can keep the task pending). The label holds only the sizes set by hand, so a later change of a default reaches every swarm. The CPU limit is lowered to the smallest node's CPU count, because Swarm rejects the task on a node with fewer CPUs
