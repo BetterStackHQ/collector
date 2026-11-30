@@ -23,6 +23,18 @@ services:
       rollback_config:
         parallelism: 1
         delay: 10s
+      # deploy-to-swarm.sh sets these from COLLECTOR_CPUS, COLLECTOR_MEM_LIMIT and COLLECTOR_MEM_RESERVATION.
+      # A reservation of 0 is no reservation: on Swarm, a reservation keeps the task pending on a node
+      # that cannot set that much memory aside.
+      resources:
+        limits:
+          cpus: "${COLLECTOR_CPUS:-1.2}"
+          memory: ${COLLECTOR_MEM_LIMIT:-1024m}
+        reservations:
+          memory: ${COLLECTOR_MEM_RESERVATION:-0}
+      # The sizes that were set by hand, so that the next run of deploy-to-swarm.sh keeps them
+      labels:
+        - "better-stack.sizing=${COLLECTOR_SIZING_LABEL:-}"
     healthcheck:
       test: ["CMD-SHELL", "if [ -x /var/lib/better-stack/collector/healthcheck.sh ]; then /var/lib/better-stack/collector/healthcheck.sh; else exit 0; fi"]
       interval: 60s

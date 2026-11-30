@@ -40,10 +40,20 @@
 #     COLLECTOR_HOST_MEM_LIMIT=4096m
 # - Keys: COLLECTOR_HOST_CPUS, COLLECTOR_HOST_MEM_LIMIT, COLLECTOR_HOST_MEM_RESERVATION, COLLECTOR_HOST_GOMEMLIMIT, COLLECTOR_HOST_OBI_RESTART_MIB
 # - A key that is not in the file keeps its default. The memory values that are not set follow COLLECTOR_HOST_MEM_LIMIT.
-# - The collector is one swarm service with one size for all nodes, so COLLECTOR_CPUS, COLLECTOR_MEM_LIMIT and
-#   COLLECTOR_MEM_RESERVATION do nothing here.
+#
+# Size of the collector service, one size for all nodes:
+# - COLLECTOR_CPUS (default 1.2), COLLECTOR_MEM_LIMIT (default 1024m) and COLLECTOR_MEM_RESERVATION (default none:
+#   on Swarm, a reservation keeps the collector pending on a node that cannot set that much memory aside).
+# - Set them in the environment of this script, or above the first [node names] line of a SWARM_SIZING_FILE.
+# - The service keeps the sizes that were set by hand, so the next install or force_upgrade without them keeps them.
+#   A SWARM_SIZING_FILE replaces them: a key that is not in the file gets its default.
+# - The CPU limit is lowered to the CPU count of the smallest node, and the default memory limit to its memory.
+#
 # - SWARM_SIZING_FILE: A file on this machine with the sizes of many nodes. Each section starts with the
-#   node names in brackets, as "docker node ls" prints them, and holds the keys for those nodes:
+#   node names in brackets, as "docker node ls" prints them, and holds the keys for those nodes.
+#   The keys of the collector service come before the first section:
+#     COLLECTOR_MEM_LIMIT=2048m
+#
 #     [db-1 db-2]
 #     COLLECTOR_HOST_CPUS=2
 #     COLLECTOR_HOST_MEM_LIMIT=4096m
@@ -52,6 +62,7 @@
 #     COLLECTOR_HOST_CPUS=3
 #   With this file, install, force_upgrade and collector_host_only replace the sizing.env of every node:
 #   a node in the file gets its section, and a node that is not in the file gets the defaults.
+#   collector_host_only does not change the collector service, so it does not use the collector's keys.
 #
 # Node filtering:
 # - To deploy only to specific nodes, label them beforehand:
@@ -434,21 +445,32 @@ load_swarm_sizing() {
         fi
         key="${BASH_REMATCH[1]}"
         value="${BASH_REMATCH[2]}"
-        if [[ "$in_section" != true ]]; then
-            swarm_sizing_fail "$number" "$key comes before the first [node names] line"
-        fi
-        case "$key" in
-            COLLECTOR_CPUS|COLLECTOR_MEM_LIMIT|COLLECTOR_MEM_RESERVATION)
-                swarm_sizing_fail "$number" "$key does nothing on Swarm: the collector is one service with one size for all nodes"
-                ;;
-        esac
         case " $SIZING_KEYS " in
             *" $key "*) ;;
-            *) swarm_sizing_fail "$number" "unknown key $key (keys: $(echo "$SIZING_KEYS" | tr ' ' '\n' | grep '^COLLECTOR_HOST_' | tr '\n' ' '))" ;;
+            *) swarm_sizing_fail "$number" "unknown key $key (keys: $SIZING_KEYS)" ;;
         esac
         if ! sizing_value_valid "$key" "$value"; then
             swarm_sizing_fail "$number" "$key=$value is not valid, use $(sizing_format_hint "$key")"
         fi
+        # The collector is one service with one size for all nodes, so its keys come before the node sections
+        case "$key" in
+            COLLECTOR_HOST_*)
+                if [[ "$in_section" != true ]]; then
+                    swarm_sizing_fail "$number" "$key sizes the better-stack-collector-host container of a node, so it goes in a [node names] section"
+                fi
+                ;;
+            *)
+                if [[ "$in_section" == true ]]; then
+                    swarm_sizing_fail "$number" "$key sizes the collector service, which has one size for all nodes, so it goes above the first [node names] line"
+                fi
+                local file_var="SWARM_FILE_$key"
+                if [[ -n "${!file_var:-}" ]]; then
+                    swarm_sizing_fail "$number" "$key is set twice"
+                fi
+                printf -v "$file_var" '%s' "$value"
+                continue
+                ;;
+        esac
         for node in $section_nodes; do
             if echo "$SWARM_SIZING" | grep -q -- "^$node $key="; then
                 swarm_sizing_fail "$number" "$key is set twice for $node"
@@ -459,6 +481,81 @@ load_swarm_sizing() {
 
     SWARM_SIZING_LOADED=true
     print_green "✓ Read sizes for $(echo "$SWARM_SIZING_NODES" | grep -c .) nodes from $SWARM_SIZING_FILE, the other nodes get the defaults"
+    echo
+}
+
+COLLECTOR_SIZING_KEYS="COLLECTOR_CPUS COLLECTOR_MEM_LIMIT COLLECTOR_MEM_RESERVATION"
+COLLECTOR_SIZING_LABEL=""
+
+# Sets the size of the collector service, one size for all nodes. A size comes from the environment, then from
+# SWARM_SIZING_FILE, then from the running service, then from the default. The service keeps the sizes that were
+# set by hand in its better-stack.sizing label. A SWARM_SIZING_FILE replaces them, as it replaces the node sizes.
+resolve_collector_sizing() {
+    local key value saved="" token saved_var file_var node_info min_cpus="" min_mem_mib=""
+    eval "$SIZING_FUNCTIONS"
+
+    if [[ "$SWARM_SIZING_LOADED" != true ]]; then
+        saved=$($SSH_CMD "$MANAGER_NODE" "docker service inspect better-stack_collector --format '{{index .Spec.Labels \"better-stack.sizing\"}}' 2>/dev/null" </dev/null 2>/dev/null || true)
+        for token in $saved; do
+            key="${token%%=*}"
+            value="${token#*=}"
+            if [[ " $COLLECTOR_SIZING_KEYS " == *" $key "* && "$token" == *=* ]] && sizing_value_valid "$key" "$value"; then
+                printf -v "SWARM_SAVED_$key" '%s' "$value"
+            else
+                echo "Ignoring $token in the better-stack.sizing label of the collector service"
+            fi
+        done
+    fi
+
+    for key in $COLLECTOR_SIZING_KEYS; do
+        value="${!key:-}"
+        file_var="SWARM_FILE_$key"
+        saved_var="SWARM_SAVED_$key"
+        if [[ -n "$value" ]]; then
+            if ! sizing_value_valid "$key" "$value"; then
+                print_red "Error: $key=$value is not valid, use $(sizing_format_hint "$key")"
+                exit 1
+            fi
+        else
+            value="${!file_var:-${!saved_var:-}}"
+        fi
+        printf -v "$key" '%s' "$value"
+        if [[ -n "$value" ]]; then
+            COLLECTOR_SIZING_LABEL="${COLLECTOR_SIZING_LABEL:+$COLLECTOR_SIZING_LABEL }$key=$value"
+        fi
+    done
+
+    # Docker rejects a CPU limit above a node's CPU count, so the smallest node sets the highest limit
+    node_info=$($SSH_CMD "$MANAGER_NODE" "docker node inspect \$(docker node ls -q) --format '{{.Description.Hostname}} {{.Description.Resources.NanoCPUs}} {{.Description.Resources.MemoryBytes}}'" </dev/null 2>/dev/null || true)
+    read -r min_cpus min_mem_mib < <(echo "$node_info" | awk -v nodes="$(echo $NODES)" '
+        BEGIN { n = split(nodes, list, " "); for (i = 1; i <= n; i++) want[list[i]] = 1 }
+        ($1 in want) && $2 > 0 && $3 > 0 {
+            cpus = int($2 / 1000000000); mib = int($3 / 1048576)
+            if (!seen || cpus < min_cpus) min_cpus = cpus
+            if (!seen || mib < min_mib) min_mib = mib
+            seen = 1
+        }
+        END { if (seen) print min_cpus, min_mib }') || true
+
+    COLLECTOR_CPUS="${COLLECTOR_CPUS:-1.2}"
+    if [[ "$min_cpus" =~ ^[0-9]+$ ]] && awk -v want="$COLLECTOR_CPUS" -v max="$min_cpus" 'BEGIN { exit !(want + 0 > max + 0) }'; then
+        echo "The smallest node has $min_cpus CPUs, lowering COLLECTOR_CPUS from $COLLECTOR_CPUS to $min_cpus"
+        COLLECTOR_CPUS="$min_cpus"
+    fi
+    if [[ -z "$COLLECTOR_MEM_LIMIT" ]]; then
+        COLLECTOR_MEM_LIMIT="1024m"
+        if [[ "$min_mem_mib" =~ ^[0-9]+$ ]] && [[ "$min_mem_mib" -gt 0 ]] && [[ "$min_mem_mib" -lt 1024 ]]; then
+            echo "The smallest node has $min_mem_mib MiB of memory, lowering COLLECTOR_MEM_LIMIT from 1024m to ${min_mem_mib}m"
+            COLLECTOR_MEM_LIMIT="${min_mem_mib}m"
+        fi
+    fi
+    if [[ -n "$COLLECTOR_MEM_RESERVATION" ]]; then
+        sizing_check_reservation COLLECTOR_MEM_RESERVATION COLLECTOR_MEM_LIMIT
+    fi
+
+    print_blue "Size of the collector service on every node:"
+    echo "  CPU limit $COLLECTOR_CPUS, memory limit $COLLECTOR_MEM_LIMIT, memory reservation ${COLLECTOR_MEM_RESERVATION:-none}"
+    echo "  Change it with $COLLECTOR_SIZING_KEYS in the environment or above the first [node names] line of a SWARM_SIZING_FILE."
     echo
 }
 
@@ -634,6 +731,10 @@ MOUNT_ENTRY
         COLLECT_OTEL_HTTP_PORT="$otel_http_port" \\
         COLLECT_OTEL_GRPC_PORT="$otel_grpc_port" \\
         COLLECT_OTEL_BIND_ADDRESS="$otel_bind_address" \\
+        COLLECTOR_CPUS="$COLLECTOR_CPUS" \\
+        COLLECTOR_MEM_LIMIT="$COLLECTOR_MEM_LIMIT" \\
+        COLLECTOR_MEM_RESERVATION="${COLLECTOR_MEM_RESERVATION:-0}" \\
+        COLLECTOR_SIZING_LABEL="$COLLECTOR_SIZING_LABEL" \\
             docker stack deploy -c docker-compose.yml better-stack
 
         # No "docker service update" after this: Swarm starts the collector on a node when the node gets the
@@ -827,6 +928,11 @@ uninstall_collector_stack() {
 
 if [[ -n "$SWARM_SIZING_FILE" && ( "$ACTION" == "install" || "$ACTION" == "force_upgrade" || "$ACTION" == "collector_host_only" ) ]]; then
     load_swarm_sizing
+fi
+
+# Before force_upgrade removes the service, which holds the sizes that were set by hand
+if [[ "$ACTION" == "install" || "$ACTION" == "force_upgrade" ]]; then
+    resolve_collector_sizing
 fi
 
 # Check for existing compose-mode installations on target nodes
