@@ -636,9 +636,9 @@ MOUNT_ENTRY
         COLLECT_OTEL_BIND_ADDRESS="$otel_bind_address" \\
             docker stack deploy -c docker-compose.yml better-stack
 
-        # Trigger service reconciliation to schedule tasks on newly labeled nodes
-        echo "Reconciling service to pick up node label changes..."
-        docker service update better-stack_collector
+        # No "docker service update" after this: Swarm starts the collector on a node when the node gets the
+        # better-stack.collector label, and stops it when the label goes. A service update right after the
+        # deploy can fail with "update out of sequence", while Swarm still applies the deploy to the service.
 
         echo "Stack deployment initiated."
 EOF
