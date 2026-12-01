@@ -1,0 +1,32 @@
+diff --git a/metrics/ksm/ksm.go b/metrics/ksm/ksm.go
+index d8bf913..04dea81 100644
+--- a/metrics/ksm/ksm.go
++++ b/metrics/ksm/ksm.go
+@@ -48,7 +48,6 @@ func NewKSM(listenAddr string, minAge time.Duration) (*KSM, error) {
+ 			"persistentvolumes":      struct{}{},
+ 			"pods":                   struct{}{},
+ 			"services":               struct{}{},
+-			"endpoints":              struct{}{},
+ 			"storageclasses":         struct{}{},
+ 			"volumeattachments":      struct{}{},
+ 		},
+diff --git a/metrics/ksm/resources_test.go b/metrics/ksm/resources_test.go
+new file mode 100644
+index 0000000..b4f97af
+--- /dev/null
++++ b/metrics/ksm/resources_test.go
+@@ -0,0 +1,14 @@
++package ksm
++
++import (
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestResourcesExcludeDeprecatedEndpoints(t *testing.T) {
++	k, err := NewKSM("127.0.0.1:10303", 0)
++	require.NoError(t, err)
++	require.NotContains(t, k.opts.Resources, "endpoints")
++	require.Contains(t, k.opts.Resources, "services")
++}
