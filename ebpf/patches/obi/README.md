@@ -32,6 +32,7 @@ digest is pinned in `ebpf/Dockerfile`.
 | 025 | Keep unchanged | No upstream equivalent. |
 | 026 | Keep unchanged | No upstream equivalent. |
 | 027 | New | No upstream equivalent. |
+| 028 | New | The `resolve_local_port()` and `parse_full_sock_info()` helpers, their host test and the test stub are the ones upstream added after v1.0.0 in [#3992](https://github.com/open-telemetry/opentelemetry-ebpf-instrumentation/pull/3992), copied unchanged. Upstream uses them only for its network statistics; its `tcp_close` probe in the generic tracer still builds the key from `skc_num`. On a rebase past #3992, drop those hunks and keep the one in `k_tracer.c`. |
 
 Do not restore 009 ahead of 010: the upstream fill invalidation and mapped-window
 bounds are part of the base. A successful fill can copy less than `msg->size`
@@ -915,3 +916,46 @@ Go-specific tracing enabled and disabled, including a real Go HTTP client in bot
   append branch. The regression guard is end to end: a Laravel (PDO, MySQL
   8.4) app reaching MySQL through a ClusterIP Service, where loose `SELECT`
   server spans for the first statement of each connection should stay at 0.
+* 028-close-with-released-port.patch
+  Remove a connection's request state when the server closes a socket the
+  kernel has already moved to `TCP_CLOSE`. Behind nginx, PHP-FPM request spans
+  came out minutes long, as roots of a trace of their own, and the request
+  that should have had the span had none.
+
+  The `tcp_close` probe builds the connection key from `skc_num`. The kernel
+  sets `skc_num` to 0 when a socket enters `TCP_CLOSE` (`__inet_put_port`),
+  which happens before `close()` whenever both sides have sent their FIN.
+  PHP-FPM closes every request that way: it writes the response, calls
+  `shutdown(SHUT_WR)`, reads until nginx closes, then calls `close()`
+  (`fcgi_close` in PHP's `main/fastcgi.c`). The key with port 0 matched nothing
+  the send and receive probes had stored under the bound port, so nothing was
+  removed. One of the reads after the response returns the empty `FCGI_STDIN`
+  record nginx sent with the request (8 bytes, `01 05 00 01 00 00 00 00`), and
+  a read after a finished request opens a new request. That request stayed in
+  `ongoing_tcp_req` with no end, one per PHP-FPM request, until the LRU evicted
+  it. When nginx's source port came round again to the same worker, the new
+  request's bytes were appended to the old entry and its response ended it: one
+  span with the old start time and the old trace, and none for the new request.
+
+  The probe now reads the bound port from `inet_sport`, which the kernel keeps,
+  when `skc_num` is 0, and uses that key for the request cleanup
+  (`force_sent_event`, `terminate_http_request_if_needed`,
+  `finish_ongoing_tcp_req`, `connection_tracker`). The failed-connect check
+  before it keeps the key with port 0: a refused connect also reaches
+  `tcp_close` in `TCP_CLOSE`, and with the bound port that check would find the
+  connect record and report the failure a second time. mysqld calls
+  `shutdown()` before `close()` too and left an entry per connection the same
+  way; those are removed now as well.
+
+  The leftover 8-byte request is now sent to userspace on close, as any request
+  without a response is, and dropped there: `maybeFastCGI` needs more than a
+  header.
+
+  The host test (`test_resolve_local_port`) covers only the port helper.
+  Nothing covers the call in the `tcp_close` probe; when restacking, check the
+  port is resolved after the failed-connect block and before
+  `force_sent_event`. The regression guard is end to end: nginx and PHP-FPM
+  with `fastcgi_pass` and no `fastcgi_keep_conn`, steady traffic for 15
+  minutes, then count the entries of `ongoing_tcp_req` with port 9000 and
+  `end_monotime_ns` 0 (`bpftool map dump name ongoing_tcp_req`). It should stay
+  near 0; without the patch it grows by one per request.
