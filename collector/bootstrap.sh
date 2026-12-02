@@ -88,21 +88,29 @@ redact_url() {
 }
 
 # Function to make API request with error handling
+# Each attempt has a time limit, so a request an edge holds open is retried instead of
+# stalling the bootstrap. The largest manifest file is under 100 KB.
 make_api_request() {
     local url="$1"
     local output_file="$2"
     local max_retries=3
     local retry_count=0
+    local connect_timeout=10
+    local max_time=30
     local http_code
+    local curl_exit
+    local reason
 
     while [ $retry_count -lt $max_retries ]; do
+        # `|| curl_exit=$?` stops `set -e` from exiting on a curl error, so it gets retried
+        curl_exit=0
         if [ -n "$output_file" ]; then
-            http_code=$(curl -s -w "%{http_code}" -o "$output_file" "$url")
+            http_code=$(curl -s --connect-timeout "$connect_timeout" --max-time "$max_time" -w "%{http_code}" -o "$output_file" "$url") || curl_exit=$?
         else
-            http_code=$(curl -s -w "%{http_code}" "$url")
+            http_code=$(curl -s --connect-timeout "$connect_timeout" --max-time "$max_time" -w "%{http_code}" "$url") || curl_exit=$?
         fi
 
-        if [ "$http_code" = "200" ]; then
+        if [ "$curl_exit" = "0" ] && [ "$http_code" = "200" ]; then
             return 0
         elif [ "$http_code" = "401" ] || [ "$http_code" = "403" ]; then
             log_error "Authentication failed (HTTP $http_code). Check COLLECTOR_SECRET."
@@ -112,11 +120,18 @@ make_api_request() {
             exit 3
         else
             retry_count=$((retry_count + 1))
+            if [ "$curl_exit" = "28" ]; then
+                reason="timed out after ${max_time}s"
+            elif [ "$curl_exit" != "0" ]; then
+                reason="curl exit $curl_exit"
+            else
+                reason="HTTP $http_code"
+            fi
             if [ $retry_count -lt $max_retries ]; then
-                log_warn "Request failed (HTTP $http_code). Retrying ($retry_count/$max_retries)..."
+                log_warn "Request failed ($reason). Retrying ($retry_count/$max_retries)... URL: $(redact_url "$url")"
                 sleep 2
             else
-                log_error "Request failed after $max_retries attempts (HTTP $http_code)"
+                log_error "Request failed after $max_retries attempts ($reason). URL: $(redact_url "$url")"
                 return 1
             fi
         fi
