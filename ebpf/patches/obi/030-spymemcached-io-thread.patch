@@ -66,17 +66,25 @@ index 6a89493..fea9be9 100644
      loadNativeLibraryFromJar();
    }
 diff --git a/pkg/internal/java/agent/src/main/java/io/opentelemetry/obi/java/ebpf/ThreadInfo.java b/pkg/internal/java/agent/src/main/java/io/opentelemetry/obi/java/ebpf/ThreadInfo.java
-index a1b0edf..c1f2dd6 100644
+index a1b0edf..d6501fd 100644
 --- a/pkg/internal/java/agent/src/main/java/io/opentelemetry/obi/java/ebpf/ThreadInfo.java
 +++ b/pkg/internal/java/agent/src/main/java/io/opentelemetry/obi/java/ebpf/ThreadInfo.java
-@@ -21,6 +21,12 @@ public class ThreadInfo {
+@@ -21,6 +21,20 @@ public class ThreadInfo {
      Agent.NativeLib.ioctl(0, Agent.IOCTL_CMD, p.getAddress());
    }
  
++  // Variant for a thread that sends many packets, such as the I/O thread of spymemcached before
++  // each write. It keeps one packet buffer: sendParentThreadContext(long) allocates a direct
++  // buffer for every packet.
++  public static void sendParentThreadContext(NativeMemory packet, long parentId) {
++    IOCTLPacket.writePacket(packet, 0, OperationType.THREAD, parentId);
++    Agent.NativeLib.ioctl(0, Agent.IOCTL_CMD, packet.getAddress());
++  }
++
 +  // Removes the parent link of the calling thread. No thread has id 0, and the eBPF side deletes
 +  // the link when it gets that id.
-+  public static void clearParentThreadContext() {
-+    sendParentThreadContext(0L);
++  public static void clearParentThreadContext(NativeMemory packet) {
++    sendParentThreadContext(packet, 0L);
 +  }
 +
    // Emit variant for the thread-pool task advices. On a virtual thread the
@@ -198,10 +206,10 @@ index 0000000..c1374f6
 +}
 diff --git a/pkg/internal/java/agent/src/main/java/io/opentelemetry/obi/java/instrumentations/data/SpyMemcachedStorage.java b/pkg/internal/java/agent/src/main/java/io/opentelemetry/obi/java/instrumentations/data/SpyMemcachedStorage.java
 new file mode 100644
-index 0000000..e078e0d
+index 0000000..a3a41b8
 --- /dev/null
 +++ b/pkg/internal/java/agent/src/main/java/io/opentelemetry/obi/java/instrumentations/data/SpyMemcachedStorage.java
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,82 @@
 +/*
 + * Copyright The OpenTelemetry Authors
 + * SPDX-License-Identifier: Apache-2.0
@@ -210,6 +218,8 @@ index 0000000..e078e0d
 +package io.opentelemetry.obi.java.instrumentations.data;
 +
 +import io.opentelemetry.obi.java.Agent;
++import io.opentelemetry.obi.java.ebpf.IOCTLPacket;
++import io.opentelemetry.obi.java.ebpf.NativeMemory;
 +import io.opentelemetry.obi.java.ebpf.ThreadInfo;
 +import io.opentelemetry.obi.java.instrumentations.util.CappedConcurrentHashMap;
 +
@@ -267,28 +277,35 @@ index 0000000..e078e0d
 +  /** The I/O thread is about to write the buffer to the socket. */
 +  public static void beforeWrite() {
 +    SpyMemcachedWriteState state = state();
-+    long parent = state.parentForWrite(Agent.NativeLib.gettid());
++    if (state.packet == null) {
++      // One buffer and one gettid for the life of the I/O thread, not one for each write.
++      state.packet = new NativeMemory(IOCTLPacket.packetPrefixSize);
++      state.ioThread = Agent.NativeLib.gettid();
++    }
++    long parent = state.parentForWrite(state.ioThread);
 +    if (parent != SpyMemcachedWriteState.NO_OWNER) {
-+      ThreadInfo.sendParentThreadContext(parent);
++      ThreadInfo.sendParentThreadContext(state.packet, parent);
 +      state.linked = true;
 +    } else if (state.linked) {
-+      ThreadInfo.clearParentThreadContext();
++      ThreadInfo.clearParentThreadContext(state.packet);
 +      state.linked = false;
 +    }
 +  }
 +}
 diff --git a/pkg/internal/java/agent/src/main/java/io/opentelemetry/obi/java/instrumentations/data/SpyMemcachedWriteState.java b/pkg/internal/java/agent/src/main/java/io/opentelemetry/obi/java/instrumentations/data/SpyMemcachedWriteState.java
 new file mode 100644
-index 0000000..44ab0ce
+index 0000000..22eb693
 --- /dev/null
 +++ b/pkg/internal/java/agent/src/main/java/io/opentelemetry/obi/java/instrumentations/data/SpyMemcachedWriteState.java
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,72 @@
 +/*
 + * Copyright The OpenTelemetry Authors
 + * SPDX-License-Identifier: Apache-2.0
 + */
 +
 +package io.opentelemetry.obi.java.instrumentations.data;
++
++import io.opentelemetry.obi.java.ebpf.NativeMemory;
 +
 +/**
 + * The owners of the operations that the spymemcached I/O thread copied into the buffer it writes
@@ -308,6 +325,12 @@ index 0000000..44ab0ce
 +
 +  /** True while the kernel side holds a parent link for this thread. */
 +  public boolean linked;
++
++  /** The id of the I/O thread, 0 until its first write. */
++  public long ioThread;
++
++  /** The packet buffer of the I/O thread, null until its first write. */
++  public NativeMemory packet;
 +
 +  /**
 +   * The I/O thread starts to fill an empty buffer. An operation larger than the last buffer is
