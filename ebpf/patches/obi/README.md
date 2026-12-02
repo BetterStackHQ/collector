@@ -33,6 +33,8 @@ digest is pinned in `ebpf/Dockerfile`.
 | 026 | Keep unchanged | No upstream equivalent. |
 | 027 | New | No upstream equivalent. |
 | 028 | New | The `resolve_local_port()` and `parse_full_sock_info()` helpers, their host test and the test stub are the ones upstream added after v1.0.0 in [#3992](https://github.com/open-telemetry/opentelemetry-ebpf-instrumentation/pull/3992), copied unchanged. Upstream uses them only for its network statistics; its `tcp_close` probe in the generic tracer still builds the key from `skc_num`. On a rebase past #3992, drop those hunks and keep the one in `k_tracer.c`. |
+| 029 | New | No upstream equivalent. |
+| 030 | New | No upstream equivalent. Upstream's `JdkHttpClientInst` links the JDK HttpClient selector thread to its caller in a similar way. |
 
 Do not restore 009 ahead of 010: the upstream fill invalidation and mapped-window
 bounds are part of the base. A successful fill can copy less than `msg->size`
@@ -118,6 +120,24 @@ The privileged socket tests cover HTTP headers, TCP options, and Go/gRPC with
 Go and generic admission, removal, explicit denials, parent inheritance, denied
 children, and PID filtering disabled. Egress-integrity CI runs separately with
 Go-specific tracing enabled and disabled, including a real Go HTTP client in both port orderings.
+
+## Java agent build
+
+OBI embeds its Java agent as a jar, `pkg/internal/java/embedded/obi-java-agent.jar`,
+which upstream commits prebuilt. A patch to the agent's sources
+(`pkg/internal/java/agent/`) changes nothing until that jar is built again.
+`ebpf/Dockerfile` builds it from the patched source in the stages `obi-java-jni`
+and `obi-java-agent`, and the `obi-builder` stage puts it in place before it
+compiles OBI. The two stages do what `javaagent.Dockerfile` of the pinned tag
+does, with the same `golang` and `gradle` images: compare them with that file
+when `OBI_VERSION` changes. `gradle build` also runs the agent's unit tests and
+its format check (`spotlessCheck`), so a patch with unformatted Java fails the
+image build; `gradle :agent:spotlessApply` in `pkg/internal/java` formats it.
+
+The agent's version marker (`obi-java-agent-version.properties`) stays at 1 while
+our patches keep the packets it sends compatible. A JVM cannot replace a Java
+agent it has loaded, so a JVM that runs the agent of an earlier collector keeps
+that agent until the application restarts.
 
 ## Current patches
 
@@ -959,3 +979,74 @@ Go-specific tracing enabled and disabled, including a real Go HTTP client in bot
   minutes, then count the entries of `ongoing_tcp_req` with port 9000 and
   `end_monotime_ns` 0 (`bpftool map dump name ongoing_tcp_req`). It should stay
   near 0; without the patch it grows by one per request.
+* 029-memcached-pipelined-commands.patch
+  Make a span for every memcached command when a client writes several
+  commands before it reads a reply. spymemcached does that when two threads
+  call it at the same moment: both `get` commands leave in one TCP segment.
+  OBI made no span for any command of such an event. With 8 parallel
+  requests, 300 calls gave about 150 client spans, and a plain socket that
+  wrote `get a\r\nget b\r\n` 100 times gave none.
+
+  `memcachedReplyBackedOps` accepted several commands in one event only when
+  every command but the last had `noreply`, and `ProcessPossibleMemcachedEvent`
+  ignored the event otherwise. It now accepts them. `memcachedEventSpans`
+  reads one reply for each command from the response, in order, so each span
+  has its own status. `memcachedNextReplyStatus` skips a `VALUE` block by its
+  length, so data that looks like a reply keyword is not read as one, and
+  skips `STAT` lines. A reply that is not in the buffer counts as no error.
+
+  A TCP event has one trace context, taken when its first bytes are sent. It
+  stays with the first command that has a reply, which keeps the span ID and
+  the parent of the event, and with the `noreply` commands before it. Every
+  later command gets a span with no parent, in a trace of its own. The later
+  commands can come from other threads, for other requests, and a span in the
+  trace of another request is worse than a span with no parent. An earlier
+  version gave every command the parent of the event: with 8 parallel requests
+  up to 12% of the memcached spans were then in another request's trace.
+
+  A multi-key `get a b` is one command. It stays one span that shows the first
+  key, as before.
+* 030-spymemcached-io-thread.patch
+  Give spymemcached client spans their parent. spymemcached does all socket
+  I/O on one thread for each connection. A caller only puts an operation in a
+  queue and wakes the selector. No `Executor` or `Runnable` carries the work,
+  so the agent's thread-pool advices report no hand-off, the I/O thread has no
+  entry in `java_tasks`, and every memcached client span was the root of a
+  trace of its own, with the Java agent on or off. The AWS ElastiCache cluster
+  client is a fork with the same class names (`net.spy.memcached`), not tested
+  here.
+
+  The agent gets `SpyMemcachedInst`. `TCPMemcachedNodeImpl.addOp` and
+  `insertOp` run on the caller's thread, and the advice records that thread
+  for the operation. The I/O thread copies operations into its write buffer in
+  `fillWriteBuffer` (`BaseOperationImpl.writing` and `writeComplete` mark each
+  one) and writes the buffer in `writeSome`. Before each write the agent sends
+  the thread that owns every operation in the buffer as the parent thread, in
+  the THREAD packet the thread-pool advices use. When the buffer holds
+  operations of more than one thread, or of a thread it does not know, the
+  agent sends thread ID 0, and the eBPF side (`java_tls.c`) now deletes the
+  link of the I/O thread for that ID. Without the delete, the link of the
+  last write would parent bytes that belong to another request.
+  `SpyMemcachedWriteState` keeps the owner of an operation that is larger than
+  one buffer for the next buffer.
+
+  The parent is the request the caller's thread serves when the bytes are
+  written. This is correct on a server that keeps one thread for one request,
+  such as Tomcat. On a server where a few threads read every connection, such
+  as Play on Pekko, the thread links themselves select a wrong request under
+  parallel load, with or without this patch.
+
+  Measured on Spring MVC with Tomcat, with the request ID in the memcached
+  key: one request at a time, every `get`, `asyncGet`, `getBulk` and `set`
+  span has the correct parent (0 of 300 before). With 4 to 16 parallel
+  workers that do not send in step, 96 to 98% have it. The rest are roots:
+  their operation shared a buffer with another caller's, or was a later
+  command of a TCP event (see 029). No span was in another request's trace.
+  A read from a timer thread after its request ended stays a root.
+
+  `SpyMemcachedWriteStateTest` covers the owner rules and runs in the image
+  build. Nothing in CI covers the advices on spymemcached's classes; when
+  restacking or after a spymemcached-related change, run a Tomcat service
+  that calls spymemcached with the request ID in the key, at 1 and at 8
+  parallel requests, and check that each memcached span is in the trace of
+  the request with the same ID or has no parent.

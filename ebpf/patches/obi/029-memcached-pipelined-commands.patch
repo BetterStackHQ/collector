@@ -1,0 +1,291 @@
+diff --git a/pkg/ebpf/common/memcached_detect_transform.go b/pkg/ebpf/common/memcached_detect_transform.go
+index 084ec5c..492da48 100644
+--- a/pkg/ebpf/common/memcached_detect_transform.go
++++ b/pkg/ebpf/common/memcached_detect_transform.go
+@@ -125,7 +125,7 @@ func isMemcached(req, resp *largebuf.LargeBuffer) bool {
+ }
+ 
+ // ProcessPossibleMemcachedEvent converts a confirmed memcached TCP exchange into a memcached span.
+-// It also emits extra spans for leading noreply operations recovered from combined requests.
++// It also emits one extra span for each other command of a combined or pipelined request.
+ func ProcessPossibleMemcachedEvent(parseCtx *EBPFParseContext, event *TCPRequestInfo, requestBuffer, responseBuffer *largebuf.LargeBuffer) (request.Span, error) {
+ 	requestReader := requestBuffer.NewReader()
+ 	if parsed, ok := parseMemcachedRequests(&requestReader); ok && !parsed.IsResponse && len(parsed.Ops) > 0 {
+@@ -135,16 +135,11 @@ func ProcessPossibleMemcachedEvent(parseCtx *EBPFParseContext, event *TCPRequest
+ 			return request.Span{}, errFallback
+ 		}
+ 
+-		// Leading noreply operations must be emitted before the final reply-backed command.
+-		leading, replyOp, ok := memcachedReplyBackedOps(parsed.Ops)
+-		if !ok {
++		if _, _, ok := memcachedReplyBackedOps(parsed.Ops); !ok {
+ 			return request.Span{}, errIgnore
+ 		}
+ 
+-		emitMemcachedNoreplySpans(parseCtx, event, leading)
+-
+-		memcachedErr, status := memcachedStatus(responseBuffer)
+-		return TCPToMemcachedToSpan(event, replyOp.Op, replyOp.Key, status, memcachedErr), nil
++		return memcachedEventSpans(parseCtx, event, parsed.Ops, responseBuffer), nil
+ 	}
+ 
+ 	if responseBuffer.Len() == 0 {
+@@ -157,17 +152,14 @@ func ProcessPossibleMemcachedEvent(parseCtx *EBPFParseContext, event *TCPRequest
+ 		return request.Span{}, errFallback
+ 	}
+ 
+-	leading, replyOp, ok := memcachedReplyBackedOps(parsed.Ops)
+-	if !ok {
++	if _, _, ok := memcachedReplyBackedOps(parsed.Ops); !ok {
+ 		return request.Span{}, errIgnore
+ 	}
+ 
+ 	// Reversed buffers can happen when the TCP event is captured mid-exchange.
+ 	reverseTCPEvent(event)
+-	emitMemcachedNoreplySpans(parseCtx, event, leading)
+ 
+-	memcachedErr, status := memcachedStatus(requestBuffer)
+-	return TCPToMemcachedToSpan(event, replyOp.Op, replyOp.Key, status, memcachedErr), nil
++	return memcachedEventSpans(parseCtx, event, parsed.Ops, requestBuffer), nil
+ }
+ 
+ // parseMemcachedExplicitNoreply validates request-only memcached traffic flushed on close.
+@@ -259,6 +251,103 @@ func memcachedNoreplySpan(tcpTrace *TCPRequestInfo, op, key string) request.Span
+ 	return span
+ }
+ 
++// memcachedEventSpans returns the span of a TCP event and emits one more span for every other
++// command in it. The last command of ops has a reply.
++//
++// A client can write several commands before it reads a reply: spymemcached does that when two
++// threads call it at the same time, "get a\r\nget b\r\n". Every such command has its own reply in
++// the response, in the same order. A "noreply" command has none.
++//
++// The event has one trace context, taken when its first bytes were sent. It belongs to the first
++// command with a reply, and to the "noreply" commands before it. The commands after it can come
++// from other threads, for other requests, so their spans start traces of their own: a span with
++// no parent is better than one in the trace of another request.
++func memcachedEventSpans(parseCtx *EBPFParseContext, event *TCPRequestInfo, ops []memcachedRequestOp, response *largebuf.LargeBuffer) request.Span {
++	first := 0
++	for ops[first].Noreply {
++		first++
++	}
++
++	emitMemcachedNoreplySpans(parseCtx, event, ops[:first])
++
++	if first == len(ops)-1 {
++		memcachedErr, status := memcachedStatus(response)
++		return TCPToMemcachedToSpan(event, ops[first].Op, ops[first].Key, status, memcachedErr)
++	}
++
++	replies := response.NewReader()
++	memcachedErr, status := memcachedNextReplyStatus(&replies)
++	span := TCPToMemcachedToSpan(event, ops[first].Op, ops[first].Key, status, memcachedErr)
++
++	later := make([]request.Span, 0, len(ops)-first-1)
++	for _, op := range ops[first+1:] {
++		var laterSpan request.Span
++		if op.Noreply {
++			laterSpan = memcachedNoreplySpan(event, op.Op, op.Key)
++		} else {
++			memcachedErr, status := memcachedNextReplyStatus(&replies)
++			laterSpan = TCPToMemcachedToSpan(event, op.Op, op.Key, status, memcachedErr)
++		}
++		laterSpan.ParentSpanID = trace.SpanID{}
++		later = append(later, laterSpan)
++	}
++
++	// With no parent, detachExtraSpans gives each span a trace ID of its own.
++	detachExtraSpans(later)
++	emitTCPExtraSpans(parseCtx, event, later...)
++
++	return span
++}
++
++// memcachedNextReplyStatus reads one reply and returns its status. A reply is one line, except
++// for retrieval and stats commands: those send "VALUE" blocks or "STAT" lines and then "END".
++// A reply that is not in the buffer, because the response came in more than one segment, counts
++// as no error.
++func memcachedNextReplyStatus(r *largebuf.LargeBufferReader) (request.DBError, int) {
++	for {
++		line, ok := memcachedReadLineFromReader(r)
++		if !ok {
++			return request.DBError{}, 0
++		}
++
++		token := memcachedToken(line)
++		switch string(token) {
++		case "ERROR", "CLIENT_ERROR", "SERVER_ERROR":
++			return request.DBError{
++				ErrorCode:   string(token),
++				Description: string(bytes.TrimSpace(line)),
++			}, 1
++		case "STAT":
++			continue
++		case "VALUE":
++			if !memcachedSkipValueBlock(r, line) {
++				return request.DBError{}, 0
++			}
++			continue
++		default:
++			return request.DBError{}, 0
++		}
++	}
++}
++
++// memcachedSkipValueBlock skips the data block of a "VALUE <key> <flags> <bytes> [<cas>]" line.
++func memcachedSkipValueBlock(r *largebuf.LargeBufferReader, line []byte) bool {
++	const bytesFieldIdx = 3
++
++	var fieldBuf [memcachedFieldsBufLen][]byte
++	fields := memcachedSplitFields(line, fieldBuf[:0])
++	if len(fields) <= bytesFieldIdx {
++		return false
++	}
++
++	size, err := strconv.Atoi(string(fields[bytesFieldIdx]))
++	if err != nil || size < 0 || size > math.MaxInt-len(memcachedDelimBytes) {
++		return false
++	}
++
++	return r.Skip(size+len(memcachedDelimBytes)) == nil
++}
++
+ // emitMemcachedNoreplySpans forwards extra spans recovered from a combined or request-only event.
+ func emitMemcachedNoreplySpans(parseCtx *EBPFParseContext, trace *TCPRequestInfo, ops []memcachedRequestOp) {
+ 	if len(ops) == 0 {
+@@ -482,9 +571,10 @@ func memcachedCommandBytesField(fields [][]byte, op string) (int, bool) {
+ 	return size, true
+ }
+ 
+-// memcachedReplyBackedOps splits a combined request into the earlier "noreply"
+-// commands and the last command that matches the response in this TCP event.
++// memcachedReplyBackedOps splits a combined request into the earlier commands and the last
++// command, whose reply ends the response of this TCP event.
+ // Example: "set ... noreply" followed by "get ..." becomes leading [SET] and GET.
++// The earlier commands can be "noreply" ones or pipelined ones with a reply of their own.
+ func memcachedReplyBackedOps(ops []memcachedRequestOp) ([]memcachedRequestOp, memcachedRequestOp, bool) {
+ 	if len(ops) == 0 {
+ 		return nil, memcachedRequestOp{}, false
+@@ -494,11 +584,6 @@ func memcachedReplyBackedOps(ops []memcachedRequestOp) ([]memcachedRequestOp, me
+ 	if last.Noreply {
+ 		return nil, memcachedRequestOp{}, false
+ 	}
+-	for _, op := range ops[:len(ops)-1] {
+-		if !op.Noreply {
+-			return nil, memcachedRequestOp{}, false
+-		}
+-	}
+ 
+ 	return ops[:len(ops)-1], last, true
+ }
+diff --git a/pkg/ebpf/common/memcached_detect_transform_test.go b/pkg/ebpf/common/memcached_detect_transform_test.go
+index 5328f5d..e43e106 100644
+--- a/pkg/ebpf/common/memcached_detect_transform_test.go
++++ b/pkg/ebpf/common/memcached_detect_transform_test.go
+@@ -389,6 +389,105 @@ func TestMemcachedReplyBackedOps(t *testing.T) {
+ 
+ 	_, _, ok = memcachedReplyBackedOps([]memcachedRequestOp{{Op: "SET", Key: "session", Noreply: true}})
+ 	assert.False(t, ok)
++
++	leading, replyOp, ok = memcachedReplyBackedOps([]memcachedRequestOp{
++		{Op: "GET", Key: "a"},
++		{Op: "GET", Key: "b"},
++	})
++	require.True(t, ok)
++	assert.Equal(t, []memcachedRequestOp{{Op: "GET", Key: "a"}}, leading)
++	assert.Equal(t, memcachedRequestOp{Op: "GET", Key: "b"}, replyOp)
++}
++
++func TestProcessPossibleMemcachedEventPipelinedCommands(t *testing.T) {
++	// "<op> <key> <status>"
++	tests := []struct {
++		name       string
++		request    string
++		response   string
++		wantBefore []string // "noreply" commands before the first command with a reply
++		wantSpan   string   // the first command with a reply: the span of the event
++		wantLater  []string // the commands after it
++	}{
++		{
++			name:      "two gets in one event, both replies present",
++			request:   "get a\r\nget b\r\n",
++			response:  "VALUE a 0 1\r\nx\r\nEND\r\nEND\r\n",
++			wantSpan:  "GET a 0",
++			wantLater: []string{"GET b 0"},
++		},
++		{
++			name:      "three commands, the middle reply is an error",
++			request:   "get a\r\nincr b 1\r\nset c 0 60 1\r\nv\r\n",
++			response:  "END\r\nCLIENT_ERROR cannot increment or decrement non-numeric value\r\nSTORED\r\n",
++			wantSpan:  "GET a 0",
++			wantLater: []string{"INCR b 1", "SET c 0"},
++		},
++		{
++			name:      "the error belongs to the last command only",
++			request:   "get a\r\nget b\r\n",
++			response:  "END\r\nSERVER_ERROR out of memory\r\n",
++			wantSpan:  "GET a 0",
++			wantLater: []string{"GET b 1"},
++		},
++		{
++			name:      "the second reply is not in the buffer",
++			request:   "get a\r\nget b\r\n",
++			response:  "VALUE a 0 1\r\nx\r\nEND\r\n",
++			wantSpan:  "GET a 0",
++			wantLater: []string{"GET b 0"},
++		},
++		{
++			name:      "a value block that contains a reply keyword",
++			request:   "get a\r\nget b\r\n",
++			response:  "VALUE a 0 7\r\nERROR\r\n\r\nEND\r\nEND\r\n",
++			wantSpan:  "GET a 0",
++			wantLater: []string{"GET b 0"},
++		},
++		{
++			name:       "noreply commands before and between two pipelined ones",
++			request:    "set z 0 60 1 noreply\r\nv\r\nget a\r\nset b 0 60 1 noreply\r\nv\r\nget c\r\n",
++			response:   "END\r\nEND\r\n",
++			wantBefore: []string{"SET z 0"},
++			wantSpan:   "GET a 0",
++			wantLater:  []string{"SET b 0", "GET c 0"},
++		},
++	}
++
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			event := makeTCPReq(tt.request, 11211)
++			event.Tp.TraceId[0] = 1
++			event.Tp.SpanId[0] = 2
++			event.Tp.ParentId[0] = 3
++			var extra []request.Span
++			parseCtx := NewEBPFParseContext(nil, nil, nil)
++			parseCtx.emitSpans = func(spans []request.Span) { extra = append(extra, spans...) }
++
++			span, err := ProcessPossibleMemcachedEvent(parseCtx, &event,
++				largebuf.NewLargeBufferFrom([]byte(tt.request)), largebuf.NewLargeBufferFrom([]byte(tt.response)))
++			require.NoError(t, err)
++
++			describe := func(s request.Span) string { return fmt.Sprintf("%s %s %d", s.Method, s.Path, s.Status) }
++			assert.Equal(t, tt.wantSpan, describe(span))
++			assert.Equal(t, event.Tp.TraceId[:], span.TraceID[:], "the first command keeps the trace of the event")
++			assert.Equal(t, event.Tp.SpanId[:], span.SpanID[:])
++			assert.Equal(t, event.Tp.ParentId[:], span.ParentSpanID[:])
++
++			require.Len(t, extra, len(tt.wantBefore)+len(tt.wantLater))
++			for i, s := range extra[:len(tt.wantBefore)] {
++				assert.Equal(t, tt.wantBefore[i], describe(s))
++				assert.Equal(t, span.TraceID, s.TraceID, "a noreply command before the first reply stays in the trace")
++				assert.Equal(t, span.ParentSpanID, s.ParentSpanID)
++			}
++			for i, s := range extra[len(tt.wantBefore):] {
++				assert.Equal(t, tt.wantLater[i], describe(s))
++				assert.False(t, s.ParentSpanID.IsValid(), "a later command must not get the parent of the event")
++				assert.NotEqual(t, span.TraceID, s.TraceID, "a later command starts a trace of its own")
++				assert.False(t, s.SpanID.IsValid(), "a later command must not reuse the span ID of the event")
++			}
++		})
++	}
+ }
+ 
+ func TestMemcachedStatus(t *testing.T) {
