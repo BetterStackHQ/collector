@@ -1,0 +1,478 @@
+diff --git a/bpf/generictracer/java_tls.c b/bpf/generictracer/java_tls.c
+index d6d3a68..bdb5d40 100644
+--- a/bpf/generictracer/java_tls.c
++++ b/bpf/generictracer/java_tls.c
+@@ -143,6 +143,19 @@ int BPF_KPROBE_GUARDED(obi_kprobe_sys_ioctl) {
+ 
+         pid_key_t child = {0};
+         task_tid(&child);
++
++        // No thread has id 0. The agent sends it when the thread is about to
++        // do work that belongs to no single request, for example the I/O
++        // thread of spymemcached before it writes operations of several
++        // callers in one buffer. The link of the last hand-off must not
++        // parent that work.
++        if (!parent_id) {
++            bpf_dbg_printk("Java thread [%d] has no parent now", child.tid);
++            bpf_map_delete_elem(&java_tasks, &child);
++            obi_ctx__del(id);
++            return 0;
++        }
++
+         pid_key_t parent = child;
+         const u32 parent_tid = tid_from_pid_tgid(parent_id);
+         parent.tid = parent_tid;
+diff --git a/pkg/internal/java/agent/src/main/java/io/opentelemetry/obi/java/Agent.java b/pkg/internal/java/agent/src/main/java/io/opentelemetry/obi/java/Agent.java
+index 6a89493..fea9be9 100644
+--- a/pkg/internal/java/agent/src/main/java/io/opentelemetry/obi/java/Agent.java
++++ b/pkg/internal/java/agent/src/main/java/io/opentelemetry/obi/java/Agent.java
+@@ -14,6 +14,8 @@ import io.opentelemetry.obi.java.instrumentations.data.BytesWithLen;
+ import io.opentelemetry.obi.java.instrumentations.data.Connection;
+ import io.opentelemetry.obi.java.instrumentations.data.JdkHttpClientTask;
+ import io.opentelemetry.obi.java.instrumentations.data.SSLStorage;
++import io.opentelemetry.obi.java.instrumentations.data.SpyMemcachedStorage;
++import io.opentelemetry.obi.java.instrumentations.data.SpyMemcachedWriteState;
+ import io.opentelemetry.obi.java.instrumentations.util.ByteBufferExtractor;
+ import io.opentelemetry.obi.java.instrumentations.util.CappedConcurrentHashMap;
+ import io.opentelemetry.obi.java.instrumentations.util.NettyChannelExtractor;
+@@ -176,6 +178,10 @@ public class Agent {
+         .transform(JavaForkJoinTaskInst.transformer())
+         .type(VirtualThreadInst.type())
+         .transform(VirtualThreadInst.transformer())
++        .type(SpyMemcachedInst.nodeType())
++        .transform(SpyMemcachedInst.nodeTransformer())
++        .type(SpyMemcachedInst.operationType())
++        .transform(SpyMemcachedInst.operationTransformer())
+         .installOn(inst);
+ 
+     if (optEnabled(opts, "runtimeMetrics")) {
+@@ -220,7 +226,8 @@ public class Agent {
+           || RunnableInst.matches(clazz)
+           || JavaForkJoinTaskInst.matches(clazz)
+           || NettySSLHandlerInst.matches(clazz)
+-          || VirtualThreadInst.matches(clazz)) {
++          || VirtualThreadInst.matches(clazz)
++          || SpyMemcachedInst.matches(clazz)) {
+         if (Agent.debugOn) {
+           System.err.println("Retransforming " + clazz);
+         }
+@@ -258,6 +265,8 @@ public class Agent {
+     Class.forName(NativeMemory.class.getName());
+     Class.forName(NativeLib.class.getName());
+     Class.forName(CappedConcurrentHashMap.class.getName());
++    Class.forName(SpyMemcachedWriteState.class.getName());
++    Class.forName(SpyMemcachedStorage.class.getName());
+ 
+     loadNativeLibraryFromJar();
+   }
+diff --git a/pkg/internal/java/agent/src/main/java/io/opentelemetry/obi/java/ebpf/ThreadInfo.java b/pkg/internal/java/agent/src/main/java/io/opentelemetry/obi/java/ebpf/ThreadInfo.java
+index a1b0edf..d6501fd 100644
+--- a/pkg/internal/java/agent/src/main/java/io/opentelemetry/obi/java/ebpf/ThreadInfo.java
++++ b/pkg/internal/java/agent/src/main/java/io/opentelemetry/obi/java/ebpf/ThreadInfo.java
+@@ -21,6 +21,20 @@ public class ThreadInfo {
+     Agent.NativeLib.ioctl(0, Agent.IOCTL_CMD, p.getAddress());
+   }
+ 
++  // Variant for a thread that sends many packets, such as the I/O thread of spymemcached before
++  // each write. It keeps one packet buffer: sendParentThreadContext(long) allocates a direct
++  // buffer for every packet.
++  public static void sendParentThreadContext(NativeMemory packet, long parentId) {
++    IOCTLPacket.writePacket(packet, 0, OperationType.THREAD, parentId);
++    Agent.NativeLib.ioctl(0, Agent.IOCTL_CMD, packet.getAddress());
++  }
++
++  // Removes the parent link of the calling thread. No thread has id 0, and the eBPF side deletes
++  // the link when it gets that id.
++  public static void clearParentThreadContext(NativeMemory packet) {
++    sendParentThreadContext(packet, 0L);
++  }
++
+   // Emit variant for the thread-pool task advices. On a virtual thread the
+   // tracked parent tid is whatever platform thread submitted the task (e.g.
+   // the Tomcat Poller), which never owns the server trace: emitting it would
+diff --git a/pkg/internal/java/agent/src/main/java/io/opentelemetry/obi/java/instrumentations/SpyMemcachedInst.java b/pkg/internal/java/agent/src/main/java/io/opentelemetry/obi/java/instrumentations/SpyMemcachedInst.java
+new file mode 100644
+index 0000000..c1374f6
+--- /dev/null
++++ b/pkg/internal/java/agent/src/main/java/io/opentelemetry/obi/java/instrumentations/SpyMemcachedInst.java
+@@ -0,0 +1,108 @@
++/*
++ * Copyright The OpenTelemetry Authors
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++package io.opentelemetry.obi.java.instrumentations;
++
++import io.opentelemetry.obi.java.instrumentations.data.SpyMemcachedStorage;
++import net.bytebuddy.agent.builder.AgentBuilder;
++import net.bytebuddy.asm.Advice;
++import net.bytebuddy.description.type.TypeDescription;
++import net.bytebuddy.matcher.ElementMatcher;
++import net.bytebuddy.matcher.ElementMatchers;
++
++/**
++ * spymemcached writes every operation on its own I/O thread. A caller enqueues the operation with
++ * TCPMemcachedNodeImpl.addOp, and the I/O thread later copies it into a buffer (fillWriteBuffer)
++ * and writes the buffer (writeSome). These advices tell OBI which caller thread the bytes of a
++ * write belong to.
++ */
++public class SpyMemcachedInst {
++  private static final String NODE_CLASS = "net.spy.memcached.protocol.TCPMemcachedNodeImpl";
++  private static final String OPERATION_CLASS = "net.spy.memcached.protocol.BaseOperationImpl";
++
++  public static ElementMatcher<? super TypeDescription> nodeType() {
++    return ElementMatchers.named(NODE_CLASS);
++  }
++
++  public static ElementMatcher<? super TypeDescription> operationType() {
++    return ElementMatchers.named(OPERATION_CLASS);
++  }
++
++  public static boolean matches(Class<?> clazz) {
++    String name = clazz.getName();
++    return NODE_CLASS.equals(name) || OPERATION_CLASS.equals(name);
++  }
++
++  public static AgentBuilder.Transformer nodeTransformer() {
++    return (builder, type, classLoader, module, protectionDomain) ->
++        builder
++            .visit(
++                Advice.to(EnqueueAdvice.class)
++                    .on(
++                        ElementMatchers.namedOneOf("addOp", "insertOp")
++                            .and(ElementMatchers.takesArguments(1))))
++            .visit(
++                Advice.to(FillWriteBufferAdvice.class)
++                    .on(
++                        ElementMatchers.named("fillWriteBuffer")
++                            .and(ElementMatchers.takesArguments(1))))
++            .visit(
++                Advice.to(WriteAdvice.class)
++                    .on(ElementMatchers.named("writeSome").and(ElementMatchers.takesArguments(0))));
++  }
++
++  public static AgentBuilder.Transformer operationTransformer() {
++    return (builder, type, classLoader, module, protectionDomain) ->
++        builder
++            .visit(
++                Advice.to(WritingAdvice.class)
++                    .on(ElementMatchers.named("writing").and(ElementMatchers.takesArguments(0))))
++            .visit(
++                Advice.to(WriteCompleteAdvice.class)
++                    .on(
++                        ElementMatchers.named("writeComplete")
++                            .and(ElementMatchers.takesArguments(0))));
++  }
++
++  @SuppressWarnings("unused")
++  public static final class EnqueueAdvice {
++    @Advice.OnMethodEnter(suppress = Throwable.class)
++    public static void enter(@Advice.Argument(0) Object operation) {
++      SpyMemcachedStorage.trackOperation(operation);
++    }
++  }
++
++  @SuppressWarnings("unused")
++  public static final class FillWriteBufferAdvice {
++    @Advice.OnMethodEnter(suppress = Throwable.class)
++    public static void enter(@Advice.FieldValue("toWrite") int toWrite) {
++      SpyMemcachedStorage.bufferFill(toWrite);
++    }
++  }
++
++  @SuppressWarnings("unused")
++  public static final class WritingAdvice {
++    @Advice.OnMethodEnter(suppress = Throwable.class)
++    public static void enter(@Advice.This Object operation) {
++      SpyMemcachedStorage.operationWriting(operation);
++    }
++  }
++
++  @SuppressWarnings("unused")
++  public static final class WriteCompleteAdvice {
++    @Advice.OnMethodEnter(suppress = Throwable.class)
++    public static void enter() {
++      SpyMemcachedStorage.operationWritten();
++    }
++  }
++
++  @SuppressWarnings("unused")
++  public static final class WriteAdvice {
++    @Advice.OnMethodEnter(suppress = Throwable.class)
++    public static void enter() {
++      SpyMemcachedStorage.beforeWrite();
++    }
++  }
++}
+diff --git a/pkg/internal/java/agent/src/main/java/io/opentelemetry/obi/java/instrumentations/data/SpyMemcachedStorage.java b/pkg/internal/java/agent/src/main/java/io/opentelemetry/obi/java/instrumentations/data/SpyMemcachedStorage.java
+new file mode 100644
+index 0000000..a3a41b8
+--- /dev/null
++++ b/pkg/internal/java/agent/src/main/java/io/opentelemetry/obi/java/instrumentations/data/SpyMemcachedStorage.java
+@@ -0,0 +1,82 @@
++/*
++ * Copyright The OpenTelemetry Authors
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++package io.opentelemetry.obi.java.instrumentations.data;
++
++import io.opentelemetry.obi.java.Agent;
++import io.opentelemetry.obi.java.ebpf.IOCTLPacket;
++import io.opentelemetry.obi.java.ebpf.NativeMemory;
++import io.opentelemetry.obi.java.ebpf.ThreadInfo;
++import io.opentelemetry.obi.java.instrumentations.util.CappedConcurrentHashMap;
++
++/**
++ * Links the spymemcached I/O thread to the thread that asked for the operation it writes.
++ *
++ * <p>spymemcached, and the AWS ElastiCache cluster client that forks it, does all socket I/O on one
++ * thread per connection. A caller only puts an operation in a queue and wakes the selector: no
++ * Executor or Runnable is involved, so the thread-pool advices see no hand-off.
++ */
++public class SpyMemcachedStorage {
++  private static final int MAX_OPERATIONS = 10_000;
++
++  // key: identity hash of the operation, value: id of the thread that enqueued it
++  private static final CappedConcurrentHashMap<Integer, Long> operationOwners =
++      new CappedConcurrentHashMap<>(MAX_OPERATIONS);
++
++  private static final ThreadLocal<SpyMemcachedWriteState> writeState = new ThreadLocal<>();
++
++  private static SpyMemcachedWriteState state() {
++    SpyMemcachedWriteState state = writeState.get();
++    if (state == null) {
++      state = new SpyMemcachedWriteState();
++      writeState.set(state);
++    }
++    return state;
++  }
++
++  /** A thread enqueues an operation. */
++  public static void trackOperation(Object operation) {
++    if (operation == null) {
++      return;
++    }
++    operationOwners.put(System.identityHashCode(operation), (long) Agent.NativeLib.gettid());
++  }
++
++  /** The I/O thread calls fillWriteBuffer; bytesToWrite is 0 when the last buffer is sent. */
++  public static void bufferFill(int bytesToWrite) {
++    if (bytesToWrite == 0) {
++      state().newBuffer();
++    }
++  }
++
++  /** The I/O thread starts to copy an operation into the write buffer. */
++  public static void operationWriting(Object operation) {
++    Long owner = operationOwners.remove(System.identityHashCode(operation));
++    state().operationEnters(owner == null ? SpyMemcachedWriteState.NO_OWNER : owner);
++  }
++
++  /** The I/O thread copied the last byte of an operation into the write buffer. */
++  public static void operationWritten() {
++    state().operationWritten();
++  }
++
++  /** The I/O thread is about to write the buffer to the socket. */
++  public static void beforeWrite() {
++    SpyMemcachedWriteState state = state();
++    if (state.packet == null) {
++      // One buffer and one gettid for the life of the I/O thread, not one for each write.
++      state.packet = new NativeMemory(IOCTLPacket.packetPrefixSize);
++      state.ioThread = Agent.NativeLib.gettid();
++    }
++    long parent = state.parentForWrite(state.ioThread);
++    if (parent != SpyMemcachedWriteState.NO_OWNER) {
++      ThreadInfo.sendParentThreadContext(state.packet, parent);
++      state.linked = true;
++    } else if (state.linked) {
++      ThreadInfo.clearParentThreadContext(state.packet);
++      state.linked = false;
++    }
++  }
++}
+diff --git a/pkg/internal/java/agent/src/main/java/io/opentelemetry/obi/java/instrumentations/data/SpyMemcachedWriteState.java b/pkg/internal/java/agent/src/main/java/io/opentelemetry/obi/java/instrumentations/data/SpyMemcachedWriteState.java
+new file mode 100644
+index 0000000..22eb693
+--- /dev/null
++++ b/pkg/internal/java/agent/src/main/java/io/opentelemetry/obi/java/instrumentations/data/SpyMemcachedWriteState.java
+@@ -0,0 +1,72 @@
++/*
++ * Copyright The OpenTelemetry Authors
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++package io.opentelemetry.obi.java.instrumentations.data;
++
++import io.opentelemetry.obi.java.ebpf.NativeMemory;
++
++/**
++ * The owners of the operations that the spymemcached I/O thread copied into the buffer it writes
++ * next. An owner is the id of the thread that enqueued the operation. One instance per I/O thread,
++ * used by that thread only.
++ */
++public class SpyMemcachedWriteState {
++  /** No thread has id 0. */
++  public static final long NO_OWNER = 0L;
++
++  static final long MIXED_OWNERS = -1L;
++
++  private long bufferOwner = NO_OWNER;
++  private boolean bufferHasOperations;
++  private long currentOperationOwner = NO_OWNER;
++  private boolean operationInProgress;
++
++  /** True while the kernel side holds a parent link for this thread. */
++  public boolean linked;
++
++  /** The id of the I/O thread, 0 until its first write. */
++  public long ioThread;
++
++  /** The packet buffer of the I/O thread, null until its first write. */
++  public NativeMemory packet;
++
++  /**
++   * The I/O thread starts to fill an empty buffer. An operation larger than the last buffer is
++   * still in progress, and its remaining bytes go first into this one.
++   */
++  public void newBuffer() {
++    bufferHasOperations = operationInProgress;
++    bufferOwner = operationInProgress ? currentOperationOwner : NO_OWNER;
++  }
++
++  /** The I/O thread starts to copy an operation into the buffer. */
++  public void operationEnters(long owner) {
++    currentOperationOwner = owner;
++    operationInProgress = true;
++    if (!bufferHasOperations) {
++      bufferHasOperations = true;
++      bufferOwner = owner;
++    } else if (bufferOwner != owner) {
++      bufferOwner = MIXED_OWNERS;
++    }
++  }
++
++  /** The I/O thread copied the last byte of the current operation. */
++  public void operationWritten() {
++    operationInProgress = false;
++  }
++
++  /**
++   * The thread whose request owns every operation in the buffer, or {@link #NO_OWNER}. A buffer
++   * with operations of several threads has no owner: a client span with no parent is better than
++   * one in the trace of another request.
++   */
++  public long parentForWrite(long ioThread) {
++    if (!bufferHasOperations || bufferOwner <= NO_OWNER || bufferOwner == ioThread) {
++      return NO_OWNER;
++    }
++    return bufferOwner;
++  }
++}
+diff --git a/pkg/internal/java/agent/src/test/java/io/opentelemetry/obi/java/instrumentations/data/SpyMemcachedWriteStateTest.java b/pkg/internal/java/agent/src/test/java/io/opentelemetry/obi/java/instrumentations/data/SpyMemcachedWriteStateTest.java
+new file mode 100644
+index 0000000..90fd260
+--- /dev/null
++++ b/pkg/internal/java/agent/src/test/java/io/opentelemetry/obi/java/instrumentations/data/SpyMemcachedWriteStateTest.java
+@@ -0,0 +1,100 @@
++/*
++ * Copyright The OpenTelemetry Authors
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++package io.opentelemetry.obi.java.instrumentations.data;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++import org.junit.jupiter.api.Test;
++
++class SpyMemcachedWriteStateTest {
++  private static final long IO_THREAD = 7L;
++  private static final long NO_OWNER = SpyMemcachedWriteState.NO_OWNER;
++
++  @Test
++  void oneOperationGivesItsOwner() {
++    SpyMemcachedWriteState state = new SpyMemcachedWriteState();
++    state.newBuffer();
++    state.operationEnters(100L);
++    state.operationWritten();
++    assertEquals(100L, state.parentForWrite(IO_THREAD));
++  }
++
++  @Test
++  void operationsOfOneThreadGiveThatThread() {
++    SpyMemcachedWriteState state = new SpyMemcachedWriteState();
++    state.newBuffer();
++    state.operationEnters(100L);
++    state.operationWritten();
++    state.operationEnters(100L);
++    state.operationWritten();
++    assertEquals(100L, state.parentForWrite(IO_THREAD));
++  }
++
++  @Test
++  void operationsOfTwoThreadsGiveNoOwner() {
++    SpyMemcachedWriteState state = new SpyMemcachedWriteState();
++    state.newBuffer();
++    state.operationEnters(100L);
++    state.operationWritten();
++    state.operationEnters(200L);
++    state.operationWritten();
++    assertEquals(NO_OWNER, state.parentForWrite(IO_THREAD));
++  }
++
++  @Test
++  void anOperationWithNoKnownOwnerMakesTheBufferUnowned() {
++    SpyMemcachedWriteState state = new SpyMemcachedWriteState();
++    state.newBuffer();
++    state.operationEnters(100L);
++    state.operationWritten();
++    state.operationEnters(NO_OWNER);
++    state.operationWritten();
++    assertEquals(NO_OWNER, state.parentForWrite(IO_THREAD));
++  }
++
++  @Test
++  void anEmptyBufferHasNoOwner() {
++    SpyMemcachedWriteState state = new SpyMemcachedWriteState();
++    state.newBuffer();
++    assertEquals(NO_OWNER, state.parentForWrite(IO_THREAD));
++  }
++
++  @Test
++  void theNextBufferForgetsTheOwnersOfTheLastOne() {
++    SpyMemcachedWriteState state = new SpyMemcachedWriteState();
++    state.newBuffer();
++    state.operationEnters(100L);
++    state.operationWritten();
++    state.newBuffer();
++    assertEquals(NO_OWNER, state.parentForWrite(IO_THREAD));
++    state.operationEnters(200L);
++    state.operationWritten();
++    assertEquals(200L, state.parentForWrite(IO_THREAD));
++  }
++
++  @Test
++  void anOperationLargerThanTheBufferKeepsItsOwnerInTheNextBuffer() {
++    SpyMemcachedWriteState state = new SpyMemcachedWriteState();
++    state.newBuffer();
++    state.operationEnters(100L);
++    assertEquals(100L, state.parentForWrite(IO_THREAD));
++    state.newBuffer();
++    assertEquals(100L, state.parentForWrite(IO_THREAD));
++    state.operationWritten();
++    state.operationEnters(200L);
++    state.operationWritten();
++    assertEquals(NO_OWNER, state.parentForWrite(IO_THREAD));
++  }
++
++  @Test
++  void anOperationEnqueuedByTheIoThreadHasNoOwner() {
++    SpyMemcachedWriteState state = new SpyMemcachedWriteState();
++    state.newBuffer();
++    state.operationEnters(IO_THREAD);
++    state.operationWritten();
++    assertEquals(NO_OWNER, state.parentForWrite(IO_THREAD));
++  }
++}

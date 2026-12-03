@@ -47,10 +47,9 @@ FROM prometheuscommunity/pgbouncer-exporter:v0.12.0 AS pgbouncer-exporter
 # Add mysqld exporter to the image
 FROM prom/mysqld-exporter:v0.20.0 AS mysqld-exporter
 
-# Build OBI from source with patches
-FROM ghcr.io/open-telemetry/obi-generator:0.2.17@sha256:1ae9406f2566e32ccf5d8ba8e5ff0586a322300ae82870988ad605429021174a AS obi-builder
+# OBI source with patches. The Java agent and the OBI binary are both built from it.
+FROM ghcr.io/open-telemetry/obi-generator:0.2.17@sha256:1ae9406f2566e32ccf5d8ba8e5ff0586a322300ae82870988ad605429021174a AS obi-source
 RUN apk add --no-cache bash git make
-ARG TARGETARCH
 ARG CUSTOMIZATION_TAG="betterstack"
 ARG OBI_VERSION="v0.15.2"
 ARG OBI_REVISION="b28e4e7fe0a01f1961b7c4747a13b8ff486d6fec"
@@ -61,11 +60,48 @@ WORKDIR /tmp/obi
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY ebpf/patches/obi/ /tmp/obi-patches/
 RUN for p in /tmp/obi-patches/*.patch; do [ -e "$p" ] || break; git apply "$p"; done
+ENV OBI_RELEASE_VERSION="${OBI_VERSION}-${CUSTOMIZATION_TAG}"
+
+# OBI embeds its Java agent as a jar that upstream commits prebuilt
+# (pkg/internal/java/embedded/obi-java-agent.jar), so a patch to the agent has no effect until
+# the jar is built again. The next two stages do what javaagent.Dockerfile of the pinned OBI tag
+# does, with the same images: check them against that file when OBI_VERSION changes. The jar
+# holds the JNI library of both architectures and is the same for every target platform, so
+# both stages run on the build platform.
+FROM --platform=$BUILDPLATFORM golang:1.27.2@sha256:007a316059246276cb214df93950be77837545dc78007a73e0291a4963d5d3bf AS obi-java-jni
+ARG BUILDARCH
+COPY --from=gradle:9.8.1-jdk21-noble@sha256:d879477a2197b2b8a5eb910d007f0b1594eb440aa2740baac17ea245fcfb02f7 /opt/java/openjdk/include /opt/java/include
+WORKDIR /build
+COPY --from=obi-source /tmp/obi/pkg/internal/java/agent/src/main/c/ src/main/c/
+COPY --from=obi-source /tmp/obi/pkg/internal/java/agent/Makefile.jni Makefile.jni
+RUN case "$BUILDARCH" in \
+      amd64) NATIVE=linux-amd64; CROSS=linux-aarch64; CROSS_CC=aarch64-linux-gnu-gcc; CROSS_PKG=gcc-aarch64-linux-gnu ;; \
+      arm64) NATIVE=linux-aarch64; CROSS=linux-amd64; CROSS_CC=x86_64-linux-gnu-gcc; CROSS_PKG=gcc-x86-64-linux-gnu ;; \
+      *) echo "No JNI build for the build architecture \"$BUILDARCH\"" >&2; exit 1 ;; \
+    esac && \
+    apt-get update && apt-get install -y "$CROSS_PKG" && \
+    make -f Makefile.jni CC=gcc JAVA_HOME=/opt/java JNI_HEADERS_DIR=src/main/c \
+      BUILD_DIR="build/jni/$NATIVE" TARGET_DIR="target/classes/native/$NATIVE" && \
+    make -f Makefile.jni CC="$CROSS_CC" JAVA_HOME=/opt/java JNI_HEADERS_DIR=src/main/c \
+      BUILD_DIR="build/jni/$CROSS" TARGET_DIR="target/classes/native/$CROSS"
+
+FROM --platform=$BUILDPLATFORM gradle:9.8.1-jdk21-noble@sha256:d879477a2197b2b8a5eb910d007f0b1594eb440aa2740baac17ea245fcfb02f7 AS obi-java-agent
+WORKDIR /build
+COPY --from=obi-source /tmp/obi/pkg/internal/java .
+COPY --from=obi-java-jni /build/target/classes/native/linux-amd64/libobijni.so agent/target/classes/native/linux-amd64/libobijni.so
+COPY --from=obi-java-jni /build/target/classes/native/linux-aarch64/libobijni.so agent/target/classes/native/linux-aarch64/libobijni.so
+# "build" also runs the agent's unit tests and its format check
+RUN gradle build -x buildNativeLib-amd64 -x buildNativeLib-aarch64 --no-daemon
+
+# Build OBI from the patched source, with the Java agent built from the same source
+FROM obi-source AS obi-builder
+ARG TARGETARCH
+COPY --from=obi-java-agent /build/build/obi-java-agent.jar pkg/internal/java/embedded/obi-java-agent.jar
 ENV GOARCH=${TARGETARCH}
 RUN --mount=type=cache,target=/root/.cache/go-build \
     --mount=type=cache,target=/go/pkg/mod \
     /generate.sh && \
-    make compile RELEASE_VERSION="${OBI_VERSION}-${CUSTOMIZATION_TAG}"
+    make compile RELEASE_VERSION="${OBI_RELEASE_VERSION}"
 
 # Ruby 4.0 from the official image, the same release the collector image ships
 FROM ruby:4.0.10-slim-trixie AS ruby
