@@ -935,6 +935,26 @@ if [[ "$ACTION" == "install" || "$ACTION" == "force_upgrade" ]]; then
     resolve_collector_sizing
 fi
 
+# Stop when a node runs rootless Docker: its daemon cannot create /var/lib/better-stack, and it keeps
+# container logs and its socket in other paths and blocks eBPF, so the collector would not start or would collect little
+if [[ "$ACTION" == "install" || "$ACTION" == "force_upgrade" || "$ACTION" == "collector_host_only" ]]; then
+    print_blue "Checking for rootless Docker..."
+    ROOTLESS_NODES=""
+    for NODE in $NODES; do
+        node_target=$(get_node_target "$NODE")
+        SECURITY_OPTIONS=$(${SSH_CMD} "$node_target" "docker info --format '{{json .SecurityOptions}}'" </dev/null 2>/dev/null || true)
+        if [[ "$SECURITY_OPTIONS" == *name=rootless* ]]; then
+            ROOTLESS_NODES="${ROOTLESS_NODES:+$ROOTLESS_NODES, }$NODE"
+        fi
+    done
+    if [[ -n "$ROOTLESS_NODES" ]]; then
+        print_red "Error: Better Stack collector needs Docker running as root. The Docker daemon runs in rootless mode on: $ROOTLESS_NODES"
+        exit 1
+    fi
+    print_green "✓ Docker runs as root on all nodes"
+    echo
+fi
+
 # Check for existing compose-mode installations on target nodes
 if [[ "$ACTION" == "install" || "$ACTION" == "force_upgrade" || "$ACTION" == "collector_host_only" ]]; then
     print_blue "Checking for existing compose-mode installations..."

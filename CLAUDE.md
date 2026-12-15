@@ -107,6 +107,7 @@ Both install.sh and deploy-to-swarm.sh check for the other's naming convention t
 **Docker Swarm** (`deploy-to-swarm.sh`):
 - SSHes into manager node, discovers swarm nodes
 - Optional node filtering via `better-stack.collector=true` label
+- On install, force_upgrade and collector_host_only, stops with an error when a node runs rootless Docker, before it changes anything (uninstall still runs). A rootless daemon can run a swarm, but it cannot create `/var/lib/better-stack`
 - Collector deployed as global swarm service via `docker stack deploy`
 - The host container is deployed per-node via docker-compose (swarm doesn't support privileged/host network)
 - Supports install/uninstall/force_upgrade/collector_host_only actions; `collector_host_only` deploys the `better-stack-collector-host` container on each node again without `COLLECTOR_SECRET`
