@@ -93,6 +93,7 @@ Both install.sh and deploy-to-swarm.sh check for the other's naming convention t
 ### Deployment Modes
 
 **Docker Compose** (`install.sh`):
+- Stops with an error on rootless Docker (`name=rootless` in `docker info` `SecurityOptions`), before it downloads or creates anything: the rootless daemon cannot create `/var/lib/better-stack`, keeps container logs and its socket in other paths, and blocks eBPF
 - Downloads docker-compose.yml from GitHub raw URL
 - Adjusts ports, volumes, mounts via awk/sed
 - Handles Docker Compose v1 compatibility

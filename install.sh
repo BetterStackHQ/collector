@@ -63,6 +63,13 @@ if version_lt "$COMPOSE_VERSION" "$MIN_COMPOSE_VERSION"; then
 fi
 echo "Detected Docker Compose version $COMPOSE_VERSION (>= $MIN_COMPOSE_VERSION)"
 
+# Stop on rootless Docker: its daemon cannot create /var/lib/better-stack, and it keeps container logs
+# and its socket in other paths and blocks eBPF, so the collector would not start or would collect little
+if docker info --format '{{json .SecurityOptions}}' 2>/dev/null | grep -q 'name=rootless'; then
+    echo "Error: Better Stack collector needs Docker running as root. This Docker daemon runs in rootless mode."
+    exit 1
+fi
+
 # Check COLLECTOR_SECRET
 if [ -z "$COLLECTOR_SECRET" ]; then
     echo "Please set COLLECTOR_SECRET environment variable"
