@@ -1,13 +1,17 @@
 ARG EBPF_AGENT_IMAGE=ghcr.io/betterstackhq/ebpf-agent:1.1.2@sha256:62c57fd4901f77955f1d6d1c1f4e9f6452df35844cb7baedbc199f0373734930
 FROM ${EBPF_AGENT_IMAGE} AS ebpf-agent-source
 
-# Build Cluster Agent from source with patches
-FROM debian:13.5 AS cluster-agent-builder
+# Go for the Cluster Agent and the exporters. They are built from source, so a Go patch release
+# reaches them without a new upstream release. Keep GO_VERSION the same as in collector/Dockerfile.
+FROM debian:13.5 AS go-builder
 RUN apt-get update && apt-get install -y curl git
-ARG GO_VERSION=1.26.8
+ARG GO_VERSION=1.26.12
 RUN curl -fsSL https://go.dev/dl/go${GO_VERSION}.linux-$(dpkg --print-architecture).tar.gz -o go.tar.gz && \
     tar -C /usr/local -xzf go.tar.gz && rm go.tar.gz
 ENV PATH="/usr/local/go/bin:${PATH}"
+
+# Build Cluster Agent from source with patches
+FROM go-builder AS cluster-agent-builder
 ARG CLUSTER_AGENT_VERSION=v1.11.9
 RUN git clone --depth 1 --branch ${CLUSTER_AGENT_VERSION} \
     https://github.com/coroot/coroot-cluster-agent.git /tmp/cluster-agent
@@ -17,16 +21,21 @@ RUN git apply *.patch
 RUN CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly \
     -o /usr/bin/coroot-cluster-agent .
 
-# Add node exporter to the image
-FROM prom/node-exporter:v1.10.2 AS node-exporter-source
+# The exporters below are built from their release tags with the build flags of their own release
+# builds (.promu.yml), and report "<version>-betterstack" in --version.
+
+# Build Node exporter from source
+FROM go-builder AS node-exporter
+ARG NODE_EXPORTER_VERSION=v1.10.2
+RUN git clone --depth 1 --branch ${NODE_EXPORTER_VERSION} \
+    https://github.com/prometheus/node_exporter.git /tmp/node-exporter
+WORKDIR /tmp/node-exporter
+RUN CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly \
+    -ldflags "-X github.com/prometheus/common/version.Version=${NODE_EXPORTER_VERSION#v}-betterstack -X github.com/prometheus/common/version.Revision=$(git rev-parse HEAD) -X github.com/prometheus/common/version.Branch=HEAD" \
+    -o /bin/node_exporter .
 
 # Build Postgres exporter from source
-FROM debian:13.5 AS postgres-exporter
-RUN apt-get update && apt-get install -y curl git
-ARG GO_VERSION=1.26.8
-RUN curl -fsSL https://go.dev/dl/go${GO_VERSION}.linux-$(dpkg --print-architecture).tar.gz -o go.tar.gz && \
-    tar -C /usr/local -xzf go.tar.gz && rm go.tar.gz
-ENV PATH="/usr/local/go/bin:${PATH}"
+FROM go-builder AS postgres-exporter
 ARG POSTGRES_EXPORTER_VERSION=v0.21.1
 RUN git clone --depth 1 --branch ${POSTGRES_EXPORTER_VERSION} \
     https://github.com/prometheus-community/postgres_exporter.git /tmp/postgres-exporter
@@ -35,17 +44,45 @@ RUN CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly \
     -ldflags "-X github.com/prometheus/common/version.Version=${POSTGRES_EXPORTER_VERSION#v}-betterstack -X github.com/prometheus/common/version.Revision=$(git rev-parse HEAD) -X github.com/prometheus/common/version.Branch=HEAD" \
     -o /bin/postgres_exporter ./cmd/postgres_exporter
 
-# Add kafka exporter to the image
-FROM danielqsj/kafka-exporter:v1.9.0 AS kafka-exporter
+# Build Kafka exporter from source
+FROM go-builder AS kafka-exporter
+ARG KAFKA_EXPORTER_VERSION=v1.9.0
+RUN git clone --depth 1 --branch ${KAFKA_EXPORTER_VERSION} \
+    https://github.com/danielqsj/kafka_exporter.git /tmp/kafka-exporter
+WORKDIR /tmp/kafka-exporter
+RUN CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly -tags netgo \
+    -ldflags "-X github.com/prometheus/common/version.Version=${KAFKA_EXPORTER_VERSION#v}-betterstack -X github.com/prometheus/common/version.Revision=$(git rev-parse HEAD) -X github.com/prometheus/common/version.Branch=HEAD" \
+    -o /bin/kafka_exporter .
 
-# Add elasticsearch exporter to the image
-FROM quay.io/prometheuscommunity/elasticsearch-exporter:v1.11.0 AS elasticsearch-exporter
+# Build Elasticsearch exporter from source
+FROM go-builder AS elasticsearch-exporter
+ARG ELASTICSEARCH_EXPORTER_VERSION=v1.11.0
+RUN git clone --depth 1 --branch ${ELASTICSEARCH_EXPORTER_VERSION} \
+    https://github.com/prometheus-community/elasticsearch_exporter.git /tmp/elasticsearch-exporter
+WORKDIR /tmp/elasticsearch-exporter
+RUN CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly \
+    -ldflags "-s -X github.com/prometheus/common/version.Version=${ELASTICSEARCH_EXPORTER_VERSION#v}-betterstack -X github.com/prometheus/common/version.Revision=$(git rev-parse HEAD) -X github.com/prometheus/common/version.Branch=HEAD" \
+    -o /bin/elasticsearch_exporter .
 
-# Add pgbouncer exporter to the image
-FROM prometheuscommunity/pgbouncer-exporter:v0.12.0 AS pgbouncer-exporter
+# Build PgBouncer exporter from source
+FROM go-builder AS pgbouncer-exporter
+ARG PGBOUNCER_EXPORTER_VERSION=v0.12.0
+RUN git clone --depth 1 --branch ${PGBOUNCER_EXPORTER_VERSION} \
+    https://github.com/prometheus-community/pgbouncer_exporter.git /tmp/pgbouncer-exporter
+WORKDIR /tmp/pgbouncer-exporter
+RUN CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly \
+    -ldflags "-X github.com/prometheus/common/version.Version=${PGBOUNCER_EXPORTER_VERSION#v}-betterstack -X github.com/prometheus/common/version.Revision=$(git rev-parse HEAD) -X github.com/prometheus/common/version.Branch=HEAD" \
+    -o /bin/pgbouncer_exporter .
 
-# Add mysqld exporter to the image
-FROM prom/mysqld-exporter:v0.20.0 AS mysqld-exporter
+# Build MySQL exporter from source
+FROM go-builder AS mysqld-exporter
+ARG MYSQLD_EXPORTER_VERSION=v0.20.0
+RUN git clone --depth 1 --branch ${MYSQLD_EXPORTER_VERSION} \
+    https://github.com/prometheus/mysqld_exporter.git /tmp/mysqld-exporter
+WORKDIR /tmp/mysqld-exporter
+RUN CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly \
+    -ldflags "-X github.com/prometheus/common/version.Version=${MYSQLD_EXPORTER_VERSION#v}-betterstack -X github.com/prometheus/common/version.Revision=$(git rev-parse HEAD) -X github.com/prometheus/common/version.Branch=HEAD" \
+    -o /bin/mysqld_exporter .
 
 # OBI source with patches. The Java agent and the OBI binary are both built from it.
 FROM ghcr.io/open-telemetry/obi-generator:0.2.17@sha256:1ae9406f2566e32ccf5d8ba8e5ff0586a322300ae82870988ad605429021174a AS obi-source
@@ -93,15 +130,19 @@ COPY --from=obi-java-jni /build/target/classes/native/linux-aarch64/libobijni.so
 # "build" also runs the agent's unit tests and its format check
 RUN gradle build -x buildNativeLib-amd64 -x buildNativeLib-aarch64 --no-daemon
 
-# Build OBI from the patched source, with the Java agent built from the same source
+# Build OBI from the patched source, with the Java agent built from the same source.
+# The generator image's clang and bpf2go make the eBPF objects. The Go compile uses OBI_GO_VERSION,
+# a newer Go patch release than the generator image has: go downloads it and checks it against
+# the Go checksum database.
 FROM obi-source AS obi-builder
 ARG TARGETARCH
+ARG OBI_GO_VERSION=1.27.5
 COPY --from=obi-java-agent /build/build/obi-java-agent.jar pkg/internal/java/embedded/obi-java-agent.jar
 ENV GOARCH=${TARGETARCH}
 RUN --mount=type=cache,target=/root/.cache/go-build \
     --mount=type=cache,target=/go/pkg/mod \
     /generate.sh && \
-    make compile RELEASE_VERSION="${OBI_RELEASE_VERSION}"
+    GOTOOLCHAIN=go${OBI_GO_VERSION} make compile RELEASE_VERSION="${OBI_RELEASE_VERSION}"
 
 # Ruby 4.0 from the official image, the same release the collector image ships
 FROM ruby:4.0.10-slim-trixie AS ruby
@@ -166,7 +207,7 @@ COPY --from=ebpf-agent-source --chmod=755 /ebpf-agent /usr/local/bin/ebpf-agent
 COPY --from=cluster-agent-builder --chmod=755 /usr/bin/coroot-cluster-agent /usr/local/bin/cluster-agent
 
 # Copy Node exporter
-COPY --from=node-exporter-source --chmod=755 /bin/node_exporter /usr/local/bin/node_exporter
+COPY --from=node-exporter --chmod=755 /bin/node_exporter /usr/local/bin/node_exporter
 
 # Copy Postgres exporter
 COPY --from=postgres-exporter --chmod=755 /bin/postgres_exporter /usr/local/bin/postgres_exporter
