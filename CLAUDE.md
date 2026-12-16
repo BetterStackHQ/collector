@@ -93,6 +93,7 @@ Both install.sh and deploy-to-swarm.sh check for the other's naming convention t
 ### Deployment Modes
 
 **Docker Compose** (`install.sh`):
+- Stops with an error on rootless Docker (`name=rootless` in `docker info` `SecurityOptions`), before it downloads or creates anything: the rootless daemon cannot create `/var/lib/better-stack`, keeps container logs and its socket in other paths, and blocks eBPF
 - Downloads docker-compose.yml from GitHub raw URL
 - Adjusts ports, volumes, mounts via awk/sed
 - Handles Docker Compose v1 compatibility
@@ -106,6 +107,7 @@ Both install.sh and deploy-to-swarm.sh check for the other's naming convention t
 **Docker Swarm** (`deploy-to-swarm.sh`):
 - SSHes into manager node, discovers swarm nodes
 - Optional node filtering via `better-stack.collector=true` label
+- On install, force_upgrade and collector_host_only, stops with an error when a node runs rootless Docker, before it changes anything (uninstall still runs). A rootless daemon can run a swarm, but it cannot create `/var/lib/better-stack`
 - Collector deployed as global swarm service via `docker stack deploy`
 - The host container is deployed per-node via docker-compose (swarm doesn't support privileged/host network)
 - Supports install/uninstall/force_upgrade/collector_host_only actions; `collector_host_only` deploys the `better-stack-collector-host` container on each node again without `COLLECTOR_SECRET`
