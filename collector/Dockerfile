@@ -4,7 +4,7 @@ FROM timberio/vector:0.47.0-debian AS vector
 # Build Cluster Agent from source with patches
 FROM debian:13.5 AS cluster-agent-builder
 RUN apt-get update && apt-get install -y curl git
-ARG GO_VERSION=1.26.8
+ARG GO_VERSION=1.26.12
 RUN curl -fsSL https://go.dev/dl/go${GO_VERSION}.linux-$(dpkg --print-architecture).tar.gz -o go.tar.gz && \
   tar -C /usr/local -xzf go.tar.gz && rm go.tar.gz
 ENV PATH="/usr/local/go/bin:${PATH}"
