@@ -9,8 +9,10 @@ RUN curl -fsSL https://go.dev/dl/go${GO_VERSION}.linux-$(dpkg --print-architectu
   tar -C /usr/local -xzf go.tar.gz && rm go.tar.gz
 ENV PATH="/usr/local/go/bin:${PATH}"
 ARG CLUSTER_AGENT_VERSION=v1.11.9
+ARG CLUSTER_AGENT_REVISION=a748a1efb8f9bb6271294a3a90c61a980fce4867
 RUN git clone --depth 1 --branch ${CLUSTER_AGENT_VERSION} \
-  https://github.com/coroot/coroot-cluster-agent.git /tmp/cluster-agent
+  https://github.com/coroot/coroot-cluster-agent.git /tmp/cluster-agent && \
+  test "$(git -C /tmp/cluster-agent rev-parse HEAD)" = "${CLUSTER_AGENT_REVISION}"
 WORKDIR /tmp/cluster-agent
 COPY ebpf/patches/cluster-agent/*.patch ./
 RUN git apply *.patch

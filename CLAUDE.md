@@ -35,7 +35,7 @@ swarm/
   docker-compose.swarm-collector-host.yml  # Regular docker-compose for the host container (needs host network)
 ```
 
-> **These version numbers are duplicated in several places — keep them in sync.** The source of truth is the `FROM`/`ARG` pins in `collector/Dockerfile` and `ebpf/Dockerfile`. When you bump one, also update its `ENV *_VERSION` line in `collector/Dockerfile` (if it has one) and the summary above.
+> **These version numbers are duplicated in several places — keep them in sync.** The source of truth is the `FROM`/`ARG` pins in `collector/Dockerfile` and `ebpf/Dockerfile`. When you bump one, also update its `ENV *_VERSION` line in `collector/Dockerfile` (if it has one) and the summary above. A source build also pins the commit of its tag in a `*_REVISION` argument: set it together with the version. `GO_VERSION` is the same in both Dockerfiles and in `.github/workflows/cluster-agent-patch-ci.yml`; CI checks that.
 
 ## Development Commands
 
