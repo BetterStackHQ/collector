@@ -25,6 +25,8 @@ RUN CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly \
 
 # The exporters below are built from their release tags with the build flags of their own release
 # builds (.promu.yml), and report "<version>-betterstack" in --version.
+# ebpf/patches/exporters holds one patch for each: it sets the versions of Go modules that have
+# security advisories. See the README there.
 # Each *_REVISION is the commit its release tag points to. The build stops if the tag moved: set
 # the revision again together with the version.
 
@@ -36,6 +38,8 @@ RUN git clone --depth 1 --branch ${NODE_EXPORTER_VERSION} \
     https://github.com/prometheus/node_exporter.git /tmp/node-exporter && \
     test "$(git -C /tmp/node-exporter rev-parse HEAD)" = "${NODE_EXPORTER_REVISION}"
 WORKDIR /tmp/node-exporter
+COPY ebpf/patches/exporters/node_exporter.patch ./
+RUN git apply node_exporter.patch
 RUN CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly \
     -ldflags "-X github.com/prometheus/common/version.Version=${NODE_EXPORTER_VERSION#v}-betterstack -X github.com/prometheus/common/version.Revision=$(git rev-parse HEAD) -X github.com/prometheus/common/version.Branch=HEAD" \
     -o /bin/node_exporter .
@@ -48,6 +52,8 @@ RUN git clone --depth 1 --branch ${POSTGRES_EXPORTER_VERSION} \
     https://github.com/prometheus-community/postgres_exporter.git /tmp/postgres-exporter && \
     test "$(git -C /tmp/postgres-exporter rev-parse HEAD)" = "${POSTGRES_EXPORTER_REVISION}"
 WORKDIR /tmp/postgres-exporter
+COPY ebpf/patches/exporters/postgres_exporter.patch ./
+RUN git apply postgres_exporter.patch
 RUN CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly \
     -ldflags "-X github.com/prometheus/common/version.Version=${POSTGRES_EXPORTER_VERSION#v}-betterstack -X github.com/prometheus/common/version.Revision=$(git rev-parse HEAD) -X github.com/prometheus/common/version.Branch=HEAD" \
     -o /bin/postgres_exporter ./cmd/postgres_exporter
@@ -60,6 +66,8 @@ RUN git clone --depth 1 --branch ${KAFKA_EXPORTER_VERSION} \
     https://github.com/danielqsj/kafka_exporter.git /tmp/kafka-exporter && \
     test "$(git -C /tmp/kafka-exporter rev-parse HEAD)" = "${KAFKA_EXPORTER_REVISION}"
 WORKDIR /tmp/kafka-exporter
+COPY ebpf/patches/exporters/kafka_exporter.patch ./
+RUN git apply kafka_exporter.patch
 RUN CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly -tags netgo \
     -ldflags "-X github.com/prometheus/common/version.Version=${KAFKA_EXPORTER_VERSION#v}-betterstack -X github.com/prometheus/common/version.Revision=$(git rev-parse HEAD) -X github.com/prometheus/common/version.Branch=HEAD" \
     -o /bin/kafka_exporter .
@@ -72,6 +80,8 @@ RUN git clone --depth 1 --branch ${ELASTICSEARCH_EXPORTER_VERSION} \
     https://github.com/prometheus-community/elasticsearch_exporter.git /tmp/elasticsearch-exporter && \
     test "$(git -C /tmp/elasticsearch-exporter rev-parse HEAD)" = "${ELASTICSEARCH_EXPORTER_REVISION}"
 WORKDIR /tmp/elasticsearch-exporter
+COPY ebpf/patches/exporters/elasticsearch_exporter.patch ./
+RUN git apply elasticsearch_exporter.patch
 RUN CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly \
     -ldflags "-s -X github.com/prometheus/common/version.Version=${ELASTICSEARCH_EXPORTER_VERSION#v}-betterstack -X github.com/prometheus/common/version.Revision=$(git rev-parse HEAD) -X github.com/prometheus/common/version.Branch=HEAD" \
     -o /bin/elasticsearch_exporter .
@@ -84,6 +94,8 @@ RUN git clone --depth 1 --branch ${PGBOUNCER_EXPORTER_VERSION} \
     https://github.com/prometheus-community/pgbouncer_exporter.git /tmp/pgbouncer-exporter && \
     test "$(git -C /tmp/pgbouncer-exporter rev-parse HEAD)" = "${PGBOUNCER_EXPORTER_REVISION}"
 WORKDIR /tmp/pgbouncer-exporter
+COPY ebpf/patches/exporters/pgbouncer_exporter.patch ./
+RUN git apply pgbouncer_exporter.patch
 RUN CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly \
     -ldflags "-X github.com/prometheus/common/version.Version=${PGBOUNCER_EXPORTER_VERSION#v}-betterstack -X github.com/prometheus/common/version.Revision=$(git rev-parse HEAD) -X github.com/prometheus/common/version.Branch=HEAD" \
     -o /bin/pgbouncer_exporter .
@@ -96,6 +108,8 @@ RUN git clone --depth 1 --branch ${MYSQLD_EXPORTER_VERSION} \
     https://github.com/prometheus/mysqld_exporter.git /tmp/mysqld-exporter && \
     test "$(git -C /tmp/mysqld-exporter rev-parse HEAD)" = "${MYSQLD_EXPORTER_REVISION}"
 WORKDIR /tmp/mysqld-exporter
+COPY ebpf/patches/exporters/mysqld_exporter.patch ./
+RUN git apply mysqld_exporter.patch
 RUN CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly \
     -ldflags "-X github.com/prometheus/common/version.Version=${MYSQLD_EXPORTER_VERSION#v}-betterstack -X github.com/prometheus/common/version.Revision=$(git rev-parse HEAD) -X github.com/prometheus/common/version.Branch=HEAD" \
     -o /bin/mysqld_exporter .
