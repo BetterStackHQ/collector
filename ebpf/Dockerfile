@@ -13,8 +13,10 @@ ENV PATH="/usr/local/go/bin:${PATH}"
 # Build Cluster Agent from source with patches
 FROM go-builder AS cluster-agent-builder
 ARG CLUSTER_AGENT_VERSION=v1.11.9
+ARG CLUSTER_AGENT_REVISION=a748a1efb8f9bb6271294a3a90c61a980fce4867
 RUN git clone --depth 1 --branch ${CLUSTER_AGENT_VERSION} \
-    https://github.com/coroot/coroot-cluster-agent.git /tmp/cluster-agent
+    https://github.com/coroot/coroot-cluster-agent.git /tmp/cluster-agent && \
+    test "$(git -C /tmp/cluster-agent rev-parse HEAD)" = "${CLUSTER_AGENT_REVISION}"
 WORKDIR /tmp/cluster-agent
 COPY ebpf/patches/cluster-agent/*.patch ./
 RUN git apply *.patch
@@ -23,12 +25,16 @@ RUN CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly \
 
 # The exporters below are built from their release tags with the build flags of their own release
 # builds (.promu.yml), and report "<version>-betterstack" in --version.
+# Each *_REVISION is the commit its release tag points to. The build stops if the tag moved: set
+# the revision again together with the version.
 
 # Build Node exporter from source
 FROM go-builder AS node-exporter
 ARG NODE_EXPORTER_VERSION=v1.10.2
+ARG NODE_EXPORTER_REVISION=654f19dee6a0c41de78a8d6d870e8c742cdb43b9
 RUN git clone --depth 1 --branch ${NODE_EXPORTER_VERSION} \
-    https://github.com/prometheus/node_exporter.git /tmp/node-exporter
+    https://github.com/prometheus/node_exporter.git /tmp/node-exporter && \
+    test "$(git -C /tmp/node-exporter rev-parse HEAD)" = "${NODE_EXPORTER_REVISION}"
 WORKDIR /tmp/node-exporter
 RUN CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly \
     -ldflags "-X github.com/prometheus/common/version.Version=${NODE_EXPORTER_VERSION#v}-betterstack -X github.com/prometheus/common/version.Revision=$(git rev-parse HEAD) -X github.com/prometheus/common/version.Branch=HEAD" \
@@ -37,8 +43,10 @@ RUN CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly \
 # Build Postgres exporter from source
 FROM go-builder AS postgres-exporter
 ARG POSTGRES_EXPORTER_VERSION=v0.21.1
+ARG POSTGRES_EXPORTER_REVISION=05ec47a115a2c5d813e64c664213a88682fc8dc7
 RUN git clone --depth 1 --branch ${POSTGRES_EXPORTER_VERSION} \
-    https://github.com/prometheus-community/postgres_exporter.git /tmp/postgres-exporter
+    https://github.com/prometheus-community/postgres_exporter.git /tmp/postgres-exporter && \
+    test "$(git -C /tmp/postgres-exporter rev-parse HEAD)" = "${POSTGRES_EXPORTER_REVISION}"
 WORKDIR /tmp/postgres-exporter
 RUN CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly \
     -ldflags "-X github.com/prometheus/common/version.Version=${POSTGRES_EXPORTER_VERSION#v}-betterstack -X github.com/prometheus/common/version.Revision=$(git rev-parse HEAD) -X github.com/prometheus/common/version.Branch=HEAD" \
@@ -47,8 +55,10 @@ RUN CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly \
 # Build Kafka exporter from source
 FROM go-builder AS kafka-exporter
 ARG KAFKA_EXPORTER_VERSION=v1.9.0
+ARG KAFKA_EXPORTER_REVISION=8ec24078707d4d3b349e71522ebd7f179746072d
 RUN git clone --depth 1 --branch ${KAFKA_EXPORTER_VERSION} \
-    https://github.com/danielqsj/kafka_exporter.git /tmp/kafka-exporter
+    https://github.com/danielqsj/kafka_exporter.git /tmp/kafka-exporter && \
+    test "$(git -C /tmp/kafka-exporter rev-parse HEAD)" = "${KAFKA_EXPORTER_REVISION}"
 WORKDIR /tmp/kafka-exporter
 RUN CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly -tags netgo \
     -ldflags "-X github.com/prometheus/common/version.Version=${KAFKA_EXPORTER_VERSION#v}-betterstack -X github.com/prometheus/common/version.Revision=$(git rev-parse HEAD) -X github.com/prometheus/common/version.Branch=HEAD" \
@@ -57,8 +67,10 @@ RUN CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly -tags netgo \
 # Build Elasticsearch exporter from source
 FROM go-builder AS elasticsearch-exporter
 ARG ELASTICSEARCH_EXPORTER_VERSION=v1.11.0
+ARG ELASTICSEARCH_EXPORTER_REVISION=57a0ca7c43f9fb07e52272d4acd3f4315a8b9a67
 RUN git clone --depth 1 --branch ${ELASTICSEARCH_EXPORTER_VERSION} \
-    https://github.com/prometheus-community/elasticsearch_exporter.git /tmp/elasticsearch-exporter
+    https://github.com/prometheus-community/elasticsearch_exporter.git /tmp/elasticsearch-exporter && \
+    test "$(git -C /tmp/elasticsearch-exporter rev-parse HEAD)" = "${ELASTICSEARCH_EXPORTER_REVISION}"
 WORKDIR /tmp/elasticsearch-exporter
 RUN CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly \
     -ldflags "-s -X github.com/prometheus/common/version.Version=${ELASTICSEARCH_EXPORTER_VERSION#v}-betterstack -X github.com/prometheus/common/version.Revision=$(git rev-parse HEAD) -X github.com/prometheus/common/version.Branch=HEAD" \
@@ -67,8 +79,10 @@ RUN CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly \
 # Build PgBouncer exporter from source
 FROM go-builder AS pgbouncer-exporter
 ARG PGBOUNCER_EXPORTER_VERSION=v0.12.0
+ARG PGBOUNCER_EXPORTER_REVISION=6d546512ddab698296d574b4912a6b28bb101c76
 RUN git clone --depth 1 --branch ${PGBOUNCER_EXPORTER_VERSION} \
-    https://github.com/prometheus-community/pgbouncer_exporter.git /tmp/pgbouncer-exporter
+    https://github.com/prometheus-community/pgbouncer_exporter.git /tmp/pgbouncer-exporter && \
+    test "$(git -C /tmp/pgbouncer-exporter rev-parse HEAD)" = "${PGBOUNCER_EXPORTER_REVISION}"
 WORKDIR /tmp/pgbouncer-exporter
 RUN CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly \
     -ldflags "-X github.com/prometheus/common/version.Version=${PGBOUNCER_EXPORTER_VERSION#v}-betterstack -X github.com/prometheus/common/version.Revision=$(git rev-parse HEAD) -X github.com/prometheus/common/version.Branch=HEAD" \
@@ -77,8 +91,10 @@ RUN CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly \
 # Build MySQL exporter from source
 FROM go-builder AS mysqld-exporter
 ARG MYSQLD_EXPORTER_VERSION=v0.20.0
+ARG MYSQLD_EXPORTER_REVISION=11da31c961d37eab296c48ab50c38c3bdff8e2e3
 RUN git clone --depth 1 --branch ${MYSQLD_EXPORTER_VERSION} \
-    https://github.com/prometheus/mysqld_exporter.git /tmp/mysqld-exporter
+    https://github.com/prometheus/mysqld_exporter.git /tmp/mysqld-exporter && \
+    test "$(git -C /tmp/mysqld-exporter rev-parse HEAD)" = "${MYSQLD_EXPORTER_REVISION}"
 WORKDIR /tmp/mysqld-exporter
 RUN CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=readonly \
     -ldflags "-X github.com/prometheus/common/version.Version=${MYSQLD_EXPORTER_VERSION#v}-betterstack -X github.com/prometheus/common/version.Revision=$(git rev-parse HEAD) -X github.com/prometheus/common/version.Branch=HEAD" \

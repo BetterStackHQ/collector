@@ -11,6 +11,7 @@ on:
       - ".github/scripts/*ebpf_image.py"
       - "CLAUDE.md"
       - ".github/workflows/version-sync.yml"
+      - ".github/workflows/cluster-agent-patch-ci.yml"
   pull_request:
     branches:
       - main
@@ -21,6 +22,7 @@ on:
       - ".github/scripts/*ebpf_image.py"
       - "CLAUDE.md"
       - ".github/workflows/version-sync.yml"
+      - ".github/workflows/cluster-agent-patch-ci.yml"
 
 jobs:
   version-sync:
@@ -80,6 +82,18 @@ jobs:
 
           # collector builds the same cluster-agent it declares (and that ebpf ships).
           check "collector build ARG CLUSTER_AGENT_VERSION" "$(norm "$(grep -oP '^ARG CLUSTER_AGENT_VERSION=\K.*' "$COL" | head -1)")" "$ca"
+
+          # Both images build the cluster-agent from the same commit.
+          check "collector build ARG CLUSTER_AGENT_REVISION" "$(grep -oP '^ARG CLUSTER_AGENT_REVISION=\K.*' "$COL" | head -1)" "$(grep -oP '^ARG CLUSTER_AGENT_REVISION=\K.*' "$EBPF" | head -1)"
+
+          # One Go version builds the cluster-agent and the exporters, and tests the cluster-agent patches.
+          go=$(grep -oP '^ARG GO_VERSION=\K.*' "$EBPF" | head -1)
+          if [ -z "$go" ]; then
+            echo "::error::No ARG GO_VERSION in $EBPF"
+            fail=1
+          fi
+          check "collector build ARG GO_VERSION"      "$(grep -oP '^ARG GO_VERSION=\K.*' "$COL" | head -1)" "$go"
+          check "cluster-agent patch CI go-version"   "$(grep -oP '^\s*go-version: "?\K[0-9.]+' .github/workflows/cluster-agent-patch-ci.yml | head -1)" "$go"
 
           # Both images ship the same Ruby.
           check "ebpf Ruby" "$(grep -oP '^FROM ruby:\K[0-9.]+' "$EBPF" | head -1)" "$ruby"
