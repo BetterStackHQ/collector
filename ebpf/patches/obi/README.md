@@ -35,6 +35,7 @@ digest is pinned in `ebpf/Dockerfile`.
 | 028 | New | The `resolve_local_port()` and `parse_full_sock_info()` helpers, their host test and the test stub are the ones upstream added after v1.0.0 in [#3992](https://github.com/open-telemetry/opentelemetry-ebpf-instrumentation/pull/3992), copied unchanged. Upstream uses them only for its network statistics; its `tcp_close` probe in the generic tracer still builds the key from `skc_num`. On a rebase past #3992, drop those hunks and keep the one in `k_tracer.c`. |
 | 029 | New | No upstream equivalent. |
 | 030 | New | No upstream equivalent. Upstream's `JdkHttpClientInst` links the JDK HttpClient selector thread to its caller in a similar way. |
+| 031 | New | Changes `go.mod` and `go.sum` only: `andybalholm/brotli` v1.2.7, `gabriel-vasile/mimetype` v1.4.16, `mongo-driver/v2` v2.10.1, `golang.org/x/net` v0.64.0 and the OpenTelemetry modules v1.48.0, with the versions of other modules that these require. Upstream v1.0.1 still has the older versions. On a rebase, drop each module that upstream has at the fixed version or newer. |
 
 Do not restore 009 ahead of 010: the upstream fill invalidation and mapped-window
 bounds are part of the base. A successful fill can copy less than `msg->size`
