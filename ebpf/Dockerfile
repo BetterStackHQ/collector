@@ -1,4 +1,4 @@
-ARG EBPF_AGENT_IMAGE=ghcr.io/betterstackhq/ebpf-agent:1.1.5@sha256:33723a9e03e59903a351f871ad081b3dad3433e46bc72ebdb2799f51be0294ba
+ARG EBPF_AGENT_IMAGE=ghcr.io/betterstackhq/ebpf-agent:1.1.6@sha256:fe01febdcef706107ee5d94e8d18a67614c8e51b3bae4789cd2328469ac1e923
 FROM ${EBPF_AGENT_IMAGE} AS ebpf-agent-source
 
 # Go for the Cluster Agent and the exporters. They are built from source, so a Go patch release
